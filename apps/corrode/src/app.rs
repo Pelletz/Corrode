@@ -627,13 +627,6 @@ fn sidebar(
             actions.push(Action::NewChat(Some(project.clone())));
         }
     }
-    let add = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, false, connected, |ui| {
-        icons::icon(ui, Icon::Plus, theme::WEAK);
-        ui.label(RichText::new("Add folder").color(theme::WEAK));
-    });
-    if add.clicked() {
-        actions.push(Action::ChooseFolder);
-    }
 
     section(ui, "Recent");
     if let Some(e) = &session.sidebar_error {
