@@ -1,7 +1,11 @@
 //! One conversation (a thread): what was said, what ran, and whether Codex
 //! is busy right now.
 
-use corrode_protocol::{CommandStatus, ServerNotification, ThreadItem, TurnStatus};
+use std::time::Instant;
+
+use corrode_protocol::{
+    CommandStatus, ServerNotification, ThreadItem, Turn, TurnStatus, UserInput,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conversation {
@@ -11,6 +15,8 @@ pub struct Conversation {
     pub model: String,
     pub entries: Vec<Entry>,
     pub turn: TurnState,
+    /// When the running turn started, for "Working 5s".
+    pub turn_started_at: Option<Instant>,
     /// A passing status such as "Reconnecting... 2/5". Not kept in the history.
     pub status_line: Option<String>,
 }
@@ -45,6 +51,11 @@ pub enum Entry {
         text: String,
         is_error: bool,
     },
+    /// Marks the end of a turn. The window uses it to fold the work into
+    /// "Worked for 8s".
+    TurnDone {
+        duration_ms: Option<i64>,
+    },
 }
 
 impl Conversation {
@@ -55,8 +66,54 @@ impl Conversation {
             model,
             entries: Vec::new(),
             turn: TurnState::Idle,
+            turn_started_at: None,
             status_line: None,
         }
+    }
+
+    /// Rebuild a conversation from the history `thread/resume` returned.
+    pub fn from_history(thread_id: String, cwd: String, model: String, turns: &[Turn]) -> Self {
+        let mut c = Conversation::new(thread_id, cwd, model);
+        for turn in turns {
+            for item in &turn.items {
+                match item {
+                    ThreadItem::UserMessage { content, .. } => {
+                        // `filter_map` keeps only the text parts and unwraps them.
+                        let text: Vec<&str> = content
+                            .iter()
+                            .filter_map(|i| match i {
+                                UserInput::Text { text } => Some(text.as_str()),
+                                UserInput::Unsupported => None,
+                            })
+                            .collect();
+                        c.entries.push(Entry::User(text.join("\n")));
+                    }
+                    ThreadItem::AgentMessage { id, text } => c.entries.push(Entry::Agent {
+                        item_id: id.clone(),
+                        text: text.clone(),
+                    }),
+                    ThreadItem::CommandExecution {
+                        id,
+                        command,
+                        status,
+                        aggregated_output,
+                        exit_code,
+                        ..
+                    } => c.entries.push(Entry::Command {
+                        item_id: id.clone(),
+                        command: command.clone(),
+                        output: aggregated_output.clone().unwrap_or_default(),
+                        status: *status,
+                        exit_code: *exit_code,
+                    }),
+                    _ => {}
+                }
+            }
+            if turn.status != TurnStatus::InProgress {
+                c.finish_turn(turn);
+            }
+        }
+        c
     }
 
     pub fn is_busy(&self) -> bool {
@@ -70,6 +127,7 @@ impl Conversation {
         }
         self.entries.push(Entry::User(text));
         self.turn = TurnState::Starting;
+        self.turn_started_at = Some(Instant::now());
         true
     }
 
@@ -84,6 +142,8 @@ impl Conversation {
     /// `turn/start` itself failed.
     pub fn turn_failed(&mut self, error: String) {
         self.turn = TurnState::Idle;
+        self.turn_started_at = None;
+        self.entries.push(Entry::TurnDone { duration_ms: None });
         self.notice(error, true);
     }
 
@@ -92,6 +152,48 @@ impl Conversation {
             text: text.into(),
             is_error,
         });
+    }
+
+    /// Seconds since the running turn started.
+    pub fn elapsed_secs(&self) -> Option<u64> {
+        self.turn_started_at.map(|t| t.elapsed().as_secs())
+    }
+
+    /// End marker plus a notice for stopped or failed turns.
+    fn finish_turn(&mut self, turn: &Turn) {
+        // An error that already came as an `error` notification just before.
+        let already_shown = |msg: &str, entries: &[Entry]| {
+            matches!(
+                entries.last(),
+                Some(Entry::Notice { text, is_error: true }) if text.starts_with(msg)
+            )
+        };
+        let duration_ms = turn
+            .duration_ms
+            .or_else(|| self.turn_started_at.map(|t| t.elapsed().as_millis() as i64));
+        match turn.status {
+            TurnStatus::Interrupted => {
+                self.entries.push(Entry::TurnDone { duration_ms });
+                self.notice("Stopped.", false);
+            }
+            TurnStatus::Failed => {
+                let msg = turn
+                    .error
+                    .as_ref()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_else(|| "The turn failed.".into());
+                if already_shown(&msg, &self.entries) {
+                    // Keep the error after the end marker, where the window shows it.
+                    let error = self.entries.pop();
+                    self.entries.push(Entry::TurnDone { duration_ms });
+                    self.entries.extend(error);
+                } else {
+                    self.entries.push(Entry::TurnDone { duration_ms });
+                    self.notice(msg, true);
+                }
+            }
+            _ => self.entries.push(Entry::TurnDone { duration_ms }),
+        }
     }
 
     /// Apply a notification from the app-server. Notifications for other
@@ -103,28 +205,10 @@ impl Conversation {
         match notification {
             ServerNotification::TurnStarted(n) => self.turn_started(n.turn.id),
             ServerNotification::TurnCompleted(n) => {
+                self.finish_turn(&n.turn);
                 self.turn = TurnState::Idle;
+                self.turn_started_at = None;
                 self.status_line = None;
-                match n.turn.status {
-                    TurnStatus::Interrupted => self.notice("Stopped.", false),
-                    TurnStatus::Failed => {
-                        let msg = n
-                            .turn
-                            .error
-                            .map(|e| e.message)
-                            .unwrap_or_else(|| "The turn failed.".into());
-                        // The same error often came as an `error` notification
-                        // just before. Don't show it twice.
-                        let already_shown = matches!(
-                            self.entries.last(),
-                            Some(Entry::Notice { text, is_error: true }) if text.starts_with(&msg)
-                        );
-                        if !already_shown {
-                            self.notice(msg, true);
-                        }
-                    }
-                    _ => {}
-                }
             }
             ServerNotification::ItemStarted(n) => match n.item {
                 ThreadItem::AgentMessage { id, text } => {
@@ -244,6 +328,7 @@ mod tests {
 
     fn turn(status: &str) -> serde_json::Value {
         json!({"threadId": "t", "turn": {"id": "r", "status": status, "items": [],
+               "durationMs": 8000,
                "error": if status == "failed" { json!({"message": "boom"}) } else { json!(null) }}})
     }
 
@@ -252,6 +337,7 @@ mod tests {
         let mut c = conv();
         assert!(c.send_message("hi".into()));
         assert!(!c.send_message("again".into()), "busy while the turn runs");
+        assert!(c.elapsed_secs().is_some());
         c.turn_started("r".into());
         assert_eq!(c.turn, TurnState::Running("r".into()));
 
@@ -276,17 +362,22 @@ mod tests {
             json!({"threadId": "t", "turnId": "r",
             "item": {"type": "agentMessage", "id": "a", "text": "Hello!"}}),
         ));
-        assert_eq!(
-            c.entries[1],
-            Entry::Agent {
-                item_id: "a".into(),
-                text: "Hello!".into()
-            }
-        );
-
         c.apply(n("turn/completed", turn("completed")));
         assert_eq!(c.turn, TurnState::Idle);
-        assert_eq!(c.entries.len(), 2);
+        assert_eq!(c.turn_started_at, None);
+        assert_eq!(
+            c.entries,
+            vec![
+                Entry::User("hi".into()),
+                Entry::Agent {
+                    item_id: "a".into(),
+                    text: "Hello!".into()
+                },
+                Entry::TurnDone {
+                    duration_ms: Some(8000)
+                },
+            ]
+        );
     }
 
     #[test]
@@ -331,17 +422,18 @@ mod tests {
     }
 
     #[test]
-    fn stopped_and_failed_turns_leave_a_notice() {
+    fn stopped_and_failed_turns_leave_a_notice_after_the_marker() {
         let mut c = conv();
         c.send_message("hi".into());
         c.apply(n("turn/completed", turn("interrupted")));
+        assert!(matches!(c.entries[1], Entry::TurnDone { .. }));
         assert!(
-            matches!(&c.entries[1], Entry::Notice { text, is_error: false } if text == "Stopped.")
+            matches!(&c.entries[2], Entry::Notice { text, is_error: false } if text == "Stopped.")
         );
 
         c.send_message("hi".into());
         c.apply(n("turn/completed", turn("failed")));
-        assert!(matches!(&c.entries[3], Entry::Notice { text, is_error: true } if text == "boom"));
+        assert!(matches!(&c.entries[5], Entry::Notice { text, is_error: true } if text == "boom"));
         assert!(!c.is_busy());
     }
 
@@ -355,7 +447,9 @@ mod tests {
             "error": {"message": "boom"}, "willRetry": false}),
         ));
         c.apply(n("turn/completed", turn("failed")));
-        assert_eq!(c.entries.len(), 2, "user message + one error");
+        assert_eq!(c.entries.len(), 3, "user message + marker + one error");
+        assert!(matches!(c.entries[1], Entry::TurnDone { .. }));
+        assert!(matches!(c.entries[2], Entry::Notice { is_error: true, .. }));
     }
 
     #[test]
@@ -384,5 +478,42 @@ mod tests {
         c.apply(n("turn/completed", turn("completed")));
         c.turn_started("r".into()); // the response to turn/start comes last
         assert_eq!(c.turn, TurnState::Idle);
+    }
+
+    #[test]
+    fn rebuilds_history() {
+        let turns: Vec<Turn> = serde_json::from_value(json!([
+            {"id": "r1", "status": "completed", "durationMs": 21000, "items": [
+                {"type": "userMessage", "id": "u", "content": [{"type": "text", "text": "hi"}]},
+                {"type": "commandExecution", "id": "c", "command": "ls", "cwd": "/p",
+                 "status": "completed", "aggregatedOutput": "a", "exitCode": 0},
+                {"type": "agentMessage", "id": "a", "text": "hello"}
+            ]},
+            {"id": "r2", "status": "failed", "error": {"message": "boom"}, "items": [
+                {"type": "userMessage", "id": "u2", "content": [{"type": "text", "text": "again"}]}
+            ]}
+        ]))
+        .unwrap();
+        let c = Conversation::from_history("t".into(), "/p".into(), "m".into(), &turns);
+        assert_eq!(c.entries.len(), 7);
+        assert_eq!(c.entries[0], Entry::User("hi".into()));
+        assert!(matches!(
+            &c.entries[1],
+            Entry::Command {
+                exit_code: Some(0),
+                ..
+            }
+        ));
+        assert_eq!(
+            c.entries[3],
+            Entry::TurnDone {
+                duration_ms: Some(21000)
+            }
+        );
+        assert!(matches!(
+            &c.entries[6],
+            Entry::Notice { is_error: true, .. }
+        ));
+        assert!(!c.is_busy());
     }
 }

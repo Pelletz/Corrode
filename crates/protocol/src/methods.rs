@@ -204,10 +204,87 @@ pub struct ThreadStartResponse {
     pub cwd: String,
 }
 
-/// A conversation. Only the id for now; the schema has much more.
+/// A conversation. Only the fields Corrode shows; the schema has more.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub id: String,
+    /// A generated title, once Codex has made one.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The start of the first message.
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default)]
+    pub cwd: String,
+    /// Unix time in seconds.
+    #[serde(default)]
+    pub updated_at: i64,
+    /// Filled by `thread/resume`, empty in `thread/list`.
+    #[serde(default)]
+    pub turns: Vec<Turn>,
+}
+
+impl Thread {
+    /// What to show in a list: the title, or else the preview.
+    pub fn title(&self) -> &str {
+        match &self.name {
+            Some(name) if !name.trim().is_empty() => name,
+            _ if !self.preview.trim().is_empty() => &self.preview,
+            _ => "New chat",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// thread/list, thread/resume  (schemas/v2/ThreadList*.json, ThreadResume*.json)
+// ---------------------------------------------------------------------------
+
+/// `thread/list`: earlier conversations, newest first.
+pub enum ThreadList {}
+
+impl Request for ThreadList {
+    const METHOD: &'static str = "thread/list";
+    type Params = ThreadListParams;
+    type Response = ThreadListResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListResponse {
+    pub data: Vec<Thread>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// `thread/resume`: open an earlier conversation, with its history.
+pub enum ThreadResume {}
+
+impl Request for ThreadResume {
+    const METHOD: &'static str = "thread/resume";
+    type Params = ThreadResumeParams;
+    type Response = ThreadStartResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadResumeParams {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<ApprovalPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxMode>,
 }
 
 // ---------------------------------------------------------------------------
@@ -249,11 +326,18 @@ pub struct TurnStartResponse {
 
 /// One round: the user's message and everything Codex does in answer to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Turn {
     pub id: String,
     pub status: TurnStatus,
     #[serde(default)]
     pub error: Option<TurnError>,
+    /// Filled when a thread is resumed; empty while a turn is running.
+    #[serde(default)]
+    pub items: Vec<crate::ThreadItem>,
+    /// How long the turn took, once it's done.
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,9 +382,11 @@ mod tests {
     use serde_json::{Value, json};
 
     /// Our hand-written method names must exist in the official schema.
-    /// `include_str!` reads the file at compile time.
     #[test]
     fn method_names_exist_in_schema() {
+        if !crate::test_schema::available() {
+            return;
+        }
         fn methods(schema: &str) -> Vec<String> {
             let v: Value = serde_json::from_str(schema).unwrap();
             v["oneOf"]
@@ -315,7 +401,7 @@ mod tests {
                 })
                 .collect()
         }
-        let requests = methods(include_str!("../../../schemas/ClientRequest.json"));
+        let requests = methods(&crate::test_schema::text("ClientRequest.json"));
         for m in [
             Initialize::METHOD,
             AccountRead::METHOD,
@@ -323,10 +409,12 @@ mod tests {
             ThreadStart::METHOD,
             TurnStart::METHOD,
             TurnInterrupt::METHOD,
+            ThreadList::METHOD,
+            ThreadResume::METHOD,
         ] {
             assert!(requests.iter().any(|r| r == m), "{m} missing in schema");
         }
-        let notifications = methods(include_str!("../../../schemas/ClientNotification.json"));
+        let notifications = methods(&crate::test_schema::text("ClientNotification.json"));
         assert!(notifications.iter().any(|n| n == Initialized::METHOD));
     }
 
@@ -367,7 +455,10 @@ mod tests {
 
     #[test]
     fn types_match_schema() {
-        let s = schema(include_str!("../../../schemas/v1/InitializeParams.json"));
+        if !crate::test_schema::available() {
+            return;
+        }
+        let s = schema(&crate::test_schema::text("v1/InitializeParams.json"));
         check_fields(&s, &["clientInfo"], &[]);
         check_fields(
             &s["definitions"]["ClientInfo"],
@@ -375,17 +466,17 @@ mod tests {
             &["title"],
         );
 
-        let s = schema(include_str!("../../../schemas/v1/InitializeResponse.json"));
+        let s = schema(&crate::test_schema::text("v1/InitializeResponse.json"));
         check_fields(
             &s,
             &["codexHome", "platformFamily", "platformOs", "userAgent"],
             &[],
         );
 
-        let s = schema(include_str!("../../../schemas/v2/GetAccountParams.json"));
+        let s = schema(&crate::test_schema::text("v2/GetAccountParams.json"));
         check_fields(&s, &[], &["refreshToken"]);
 
-        let s = schema(include_str!("../../../schemas/v2/GetAccountResponse.json"));
+        let s = schema(&crate::test_schema::text("v2/GetAccountResponse.json"));
         check_fields(&s, &["requiresOpenaiAuth"], &["account"]);
         let chatgpt = s["definitions"]["Account"]["oneOf"]
             .as_array()
@@ -407,10 +498,10 @@ mod tests {
             );
         }
 
-        let s = schema(include_str!("../../../schemas/v2/ModelListParams.json"));
+        let s = schema(&crate::test_schema::text("v2/ModelListParams.json"));
         check_fields(&s, &[], &["cursor", "includeHidden", "limit"]);
 
-        let s = schema(include_str!("../../../schemas/v2/ModelListResponse.json"));
+        let s = schema(&crate::test_schema::text("v2/ModelListResponse.json"));
         check_fields(&s, &["data"], &["nextCursor"]);
         check_fields(
             &s["definitions"]["Model"],
@@ -425,31 +516,54 @@ mod tests {
             &[],
         );
 
-        let s = schema(include_str!("../../../schemas/v2/ThreadStartParams.json"));
+        let s = schema(&crate::test_schema::text("v2/ThreadStartParams.json"));
         check_fields(&s, &[], &["cwd", "model", "approvalPolicy", "sandbox"]);
-        let s = schema(include_str!("../../../schemas/v2/ThreadStartResponse.json"));
+        let s = schema(&crate::test_schema::text("v2/ThreadStartResponse.json"));
         check_fields(&s, &["thread", "model", "cwd"], &[]);
         check_fields(&s["definitions"]["Thread"], &["id"], &[]);
 
-        let s = schema(include_str!("../../../schemas/v2/TurnStartParams.json"));
+        let s = schema(&crate::test_schema::text("v2/TurnStartParams.json"));
         check_fields(&s, &["threadId", "input"], &[]);
-        let s = schema(include_str!("../../../schemas/v2/TurnStartResponse.json"));
+        let s = schema(&crate::test_schema::text("v2/TurnStartResponse.json"));
         check_fields(&s, &["turn"], &[]);
-        check_fields(&s["definitions"]["Turn"], &["id", "status"], &["error"]);
+        check_fields(
+            &s["definitions"]["Turn"],
+            &["id", "status"],
+            &["error", "durationMs"],
+        );
         check_fields(
             &s["definitions"]["TurnError"],
             &["message"],
             &["additionalDetails"],
         );
 
-        let s = schema(include_str!("../../../schemas/v2/TurnInterruptParams.json"));
+        let s = schema(&crate::test_schema::text("v2/TurnInterruptParams.json"));
         check_fields(&s, &["threadId", "turnId"], &[]);
+
+        let s = schema(&crate::test_schema::text("v2/ThreadListParams.json"));
+        check_fields(&s, &[], &["limit", "cursor", "archived"]);
+        let s = schema(&crate::test_schema::text("v2/ThreadListResponse.json"));
+        check_fields(&s, &["data"], &["nextCursor"]);
+        check_fields(
+            &s["definitions"]["Thread"],
+            &["id", "preview", "cwd", "updatedAt", "turns"],
+            &["name"],
+        );
+        check_fields(&s["definitions"]["Turn"], &["items"], &[]);
+
+        let s = schema(&crate::test_schema::text("v2/ThreadResumeParams.json"));
+        check_fields(&s, &["threadId"], &["approvalPolicy", "sandbox"]);
+        let s = schema(&crate::test_schema::text("v2/ThreadResumeResponse.json"));
+        check_fields(&s, &["thread", "model", "cwd"], &[]);
     }
 
     /// The string values we send must be allowed by the schema.
     #[test]
     fn enum_values_match_schema() {
-        let s = schema(include_str!("../../../schemas/v2/ThreadStartParams.json"));
+        if !crate::test_schema::available() {
+            return;
+        }
+        let s = schema(&crate::test_schema::text("v2/ThreadStartParams.json"));
         let sandbox = s["definitions"]["SandboxMode"]["enum"].as_array().unwrap();
         for m in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
             let v = serde_json::to_value(m).unwrap();
@@ -462,6 +576,16 @@ mod tests {
             let v = serde_json::to_value(p).unwrap();
             assert!(approval.contains(&v), "{v} not in schema");
         }
+    }
+
+    #[test]
+    fn thread_titles() {
+        let t: Thread = serde_json::from_value(json!({"id": "1", "preview": "say hi"})).unwrap();
+        assert_eq!(t.title(), "say hi");
+        let t: Thread =
+            serde_json::from_value(json!({"id": "1", "name": "Greeting", "preview": "say hi"}))
+                .unwrap();
+        assert_eq!(t.title(), "Greeting");
     }
 
     #[test]

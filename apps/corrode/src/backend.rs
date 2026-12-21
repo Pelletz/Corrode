@@ -9,8 +9,9 @@ use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
     AccountRead, ApprovalDecision, ApprovalPolicy, ApprovalResponse, ClientInfo, GetAccountParams,
-    Model, ModelList, ModelListParams, SandboxMode, ServerNotification, ServerRequest, ThreadStart,
-    ThreadStartParams, TurnInterrupt, TurnInterruptParams, TurnStart, TurnStartParams, UserInput,
+    Model, ModelList, ModelListParams, SandboxMode, ServerNotification, ServerRequest, ThreadList,
+    ThreadListParams, ThreadResume, ThreadResumeParams, ThreadStart, ThreadStartParams,
+    TurnInterrupt, TurnInterruptParams, TurnStart, TurnStartParams, UserInput,
 };
 use corrode_rpc::{AppServer, METHOD_NOT_FOUND, RpcError, ServerMessage};
 use corrode_session::Event;
@@ -20,9 +21,24 @@ use tokio::sync::mpsc;
 /// What the window asks the background thread to do.
 #[derive(Debug, Clone)]
 pub enum Command {
-    StartThread { cwd: String, model: Option<String> },
-    SendMessage { thread_id: String, text: String },
-    Interrupt { thread_id: String, turn_id: String },
+    /// Start a thread and, if given, send the first message right away.
+    StartThread {
+        cwd: String,
+        model: Option<String>,
+        first_message: Option<String>,
+    },
+    /// Open an earlier conversation.
+    Resume {
+        thread_id: String,
+    },
+    SendMessage {
+        thread_id: String,
+        text: String,
+    },
+    Interrupt {
+        thread_id: String,
+        turn_id: String,
+    },
 }
 
 /// The window's handle to the background thread.
@@ -117,6 +133,8 @@ async fn run(ui: Ui, mut commands: mpsc::UnboundedReceiver<Command>) {
         Err(e) => ui.send(Event::ModelsFailed(e.to_string())),
     }
 
+    refresh_threads(&server, &ui).await;
+
     // `Arc` so each command can run as its own task while this loop keeps
     // reading notifications. Otherwise a slow request would hold up the stream.
     let server = Arc::new(server);
@@ -138,7 +156,11 @@ async fn run(ui: Ui, mut commands: mpsc::UnboundedReceiver<Command>) {
 async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
     let client = server.client();
     match command {
-        Command::StartThread { cwd, model } => {
+        Command::StartThread {
+            cwd,
+            model,
+            first_message,
+        } => {
             let params = ThreadStartParams {
                 cwd: Some(cwd),
                 model,
@@ -148,8 +170,30 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
                 sandbox: Some(SandboxMode::ReadOnly),
             };
             match client.request::<ThreadStart>(&params).await {
-                Ok(r) => ui.send(Event::ThreadStarted {
-                    thread_id: r.thread.id,
+                Ok(r) => {
+                    let thread_id = r.thread.id;
+                    ui.send(Event::ThreadStarted {
+                        thread_id: thread_id.clone(),
+                        cwd: r.cwd,
+                        model: r.model,
+                    });
+                    if let Some(text) = first_message {
+                        send_message(&server, &ui, thread_id, text).await;
+                    }
+                    refresh_threads(&server, &ui).await;
+                }
+                Err(e) => ui.send(Event::ThreadFailed(e.to_string())),
+            }
+        }
+        Command::Resume { thread_id } => {
+            let params = ThreadResumeParams {
+                thread_id,
+                approval_policy: Some(ApprovalPolicy::OnRequest),
+                sandbox: Some(SandboxMode::ReadOnly),
+            };
+            match client.request::<ThreadResume>(&params).await {
+                Ok(r) => ui.send(Event::ThreadResumed {
+                    thread: r.thread,
                     cwd: r.cwd,
                     model: r.model,
                 }),
@@ -157,20 +201,7 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
             }
         }
         Command::SendMessage { thread_id, text } => {
-            let params = TurnStartParams {
-                thread_id: thread_id.clone(),
-                input: vec![UserInput::Text { text }],
-            };
-            match client.request::<TurnStart>(&params).await {
-                Ok(r) => ui.send(Event::TurnStarted {
-                    thread_id,
-                    turn_id: r.turn.id,
-                }),
-                Err(e) => ui.send(Event::TurnFailed {
-                    thread_id,
-                    error: e.to_string(),
-                }),
-            }
+            send_message(&server, &ui, thread_id, text).await;
         }
         Command::Interrupt { thread_id, turn_id } => {
             let params = TurnInterruptParams {
@@ -187,12 +218,48 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
     }
 }
 
-fn handle_server_message(server: &AppServer, ui: &Ui, message: ServerMessage) {
+async fn send_message(server: &AppServer, ui: &Ui, thread_id: String, text: String) {
+    let params = TurnStartParams {
+        thread_id: thread_id.clone(),
+        input: vec![UserInput::Text { text }],
+    };
+    match server.client().request::<TurnStart>(&params).await {
+        Ok(r) => ui.send(Event::TurnStarted {
+            thread_id,
+            turn_id: r.turn.id,
+        }),
+        Err(e) => ui.send(Event::TurnFailed {
+            thread_id,
+            error: e.to_string(),
+        }),
+    }
+}
+
+/// Reload the sidebar's list of conversations.
+async fn refresh_threads(server: &AppServer, ui: &Ui) {
+    let params = ThreadListParams {
+        limit: Some(50),
+        ..Default::default()
+    };
+    match server.client().request::<ThreadList>(&params).await {
+        Ok(r) => ui.send(Event::ThreadsLoaded(r.data)),
+        Err(e) => ui.send(Event::ThreadsFailed(e.to_string())),
+    }
+}
+
+fn handle_server_message(server: &Arc<AppServer>, ui: &Ui, message: ServerMessage) {
     match message {
         ServerMessage::Notification { method, params } => {
             match ServerNotification::parse(&method, params) {
                 Ok(ServerNotification::Other(_)) => {} // not shown yet
-                Ok(n) => ui.send(Event::Server(n)),
+                Ok(n) => {
+                    // A finished turn may have given the thread a title.
+                    if matches!(n, ServerNotification::TurnCompleted(_)) {
+                        let (server, ui) = (Arc::clone(server), ui.clone());
+                        tokio::spawn(async move { refresh_threads(&server, &ui).await });
+                    }
+                    ui.send(Event::Server(n));
+                }
                 Err(e) => eprintln!("corrode: could not read {method}: {e}"),
             }
         }

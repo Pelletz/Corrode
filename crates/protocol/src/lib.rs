@@ -39,3 +39,29 @@ pub trait Request {
 pub trait Notification {
     const METHOD: &'static str;
 }
+
+/// Helpers for tests that check our types against `schemas/`.
+///
+/// `schemas/` is generated locally with `codex app-server generate-json-schema`
+/// and isn't part of the repository. Without it these tests skip themselves.
+#[cfg(test)]
+pub(crate) mod test_schema {
+    use std::path::PathBuf;
+
+    fn dir() -> PathBuf {
+        // `CARGO_MANIFEST_DIR` is this crate's folder, set by cargo at compile time.
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schemas")
+    }
+
+    pub fn available() -> bool {
+        let found = dir().join("ClientRequest.json").exists();
+        if !found {
+            eprintln!("schemas/ not found, skipping schema check");
+        }
+        found
+    }
+
+    pub fn text(file: &str) -> String {
+        std::fs::read_to_string(dir().join(file)).expect("schema file missing")
+    }
+}

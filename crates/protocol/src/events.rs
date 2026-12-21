@@ -238,8 +238,11 @@ mod tests {
 
     #[test]
     fn method_names_exist_in_schema() {
-        let n = methods(&schema(include_str!(
-            "../../../schemas/ServerNotification.json"
+        if !crate::test_schema::available() {
+            return;
+        }
+        let n = methods(&schema(&crate::test_schema::text(
+            "ServerNotification.json",
         )));
         for m in [
             "turn/started",
@@ -252,7 +255,7 @@ mod tests {
         ] {
             assert!(n.iter().any(|x| x == m), "{m} missing in schema");
         }
-        let r = methods(&schema(include_str!("../../../schemas/ServerRequest.json")));
+        let r = methods(&schema(&crate::test_schema::text("ServerRequest.json")));
         for m in [
             "item/commandExecution/requestApproval",
             "item/fileChange/requestApproval",
@@ -263,9 +266,10 @@ mod tests {
 
     #[test]
     fn item_types_and_decisions_exist_in_schema() {
-        let s = schema(include_str!(
-            "../../../schemas/v2/ItemStartedNotification.json"
-        ));
+        if !crate::test_schema::available() {
+            return;
+        }
+        let s = schema(&crate::test_schema::text("v2/ItemStartedNotification.json"));
         let types: Vec<&str> = s["definitions"]["ThreadItem"]["oneOf"]
             .as_array()
             .unwrap()
@@ -281,8 +285,8 @@ mod tests {
         ] {
             assert!(types.contains(&t), "item type {t} missing in schema");
         }
-        let s = schema(include_str!(
-            "../../../schemas/CommandExecutionRequestApprovalResponse.json"
+        let s = schema(&crate::test_schema::text(
+            "CommandExecutionRequestApprovalResponse.json",
         ));
         let decisions = s["definitions"]["CommandExecutionApprovalDecision"].to_string();
         for d in ["accept", "acceptForSession", "decline", "cancel"] {

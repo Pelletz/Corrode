@@ -165,7 +165,7 @@ Corrode looks for `codex` on your `PATH`. To use another binary, set the `CORROD
 | `crates/protocol` | Message types, checked against `codex app-server generate-json-schema` | `serde` |
 | `crates/session` | Threads, turns, items and pending approvals as app state | `serde` |
 
-**Why hand-written types?** The app-server protocol is large and keeps growing. Corrode only models the fields it shows and keeps the official schema in `schemas/`. A test checks the types against it, so a renamed or removed field shows up when the schema is updated, not as a crash. Generated types would reject any new value a newer Codex adds.
+**Why hand-written types?** The app-server protocol is large and keeps growing. Corrode only models the fields it shows. Tests check the types against the official schema (`codex app-server generate-json-schema --out ./schemas`), so a renamed or removed field shows up when the schema is updated, not as a crash. Generated types would reject any new value a newer Codex adds.
 
 Names and crates may still change.
 

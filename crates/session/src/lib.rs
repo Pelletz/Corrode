@@ -9,7 +9,7 @@ mod conversation;
 pub use conversation::{Conversation, Entry, TurnState};
 
 use corrode_protocol::{
-    Account, GetAccountResponse, InitializeResponse, Model, ServerNotification,
+    Account, GetAccountResponse, InitializeResponse, Model, ServerNotification, Thread,
 };
 
 /// Something that happened in the background.
@@ -28,7 +28,16 @@ pub enum Event {
         cwd: String,
         model: String,
     },
+    /// An earlier conversation was opened again, with its history.
+    ThreadResumed {
+        thread: Thread,
+        cwd: String,
+        model: String,
+    },
     ThreadFailed(String),
+    /// The list of earlier conversations for the sidebar.
+    ThreadsLoaded(Vec<Thread>),
+    ThreadsFailed(String),
     /// The answer to `turn/start`.
     TurnStarted {
         thread_id: String,
@@ -69,19 +78,30 @@ pub enum Connection {
 }
 
 /// The conversation part of the window.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ThreadState {
-    /// No project folder chosen yet.
-    #[default]
-    NoProject,
+    /// A new chat: nothing sent yet, so no thread exists on the server.
+    Draft {
+        cwd: Option<String>,
+    },
+    /// `thread/start` or `thread/resume` is on its way. `pending` is the first
+    /// message, sent as soon as the thread exists.
     Starting {
         cwd: String,
+        pending: Option<String>,
     },
     Ready(Conversation),
     Failed {
         cwd: String,
         error: String,
     },
+}
+
+// `Default` by hand, because the default variant has a field.
+impl Default for ThreadState {
+    fn default() -> Self {
+        ThreadState::Draft { cwd: None }
+    }
 }
 
 /// Everything the window shows.
@@ -91,6 +111,8 @@ pub struct Session {
     pub account: Load<GetAccountResponse>,
     pub models: Load<Vec<Model>>,
     pub thread: ThreadState,
+    /// Earlier conversations, newest first.
+    pub threads: Load<Vec<Thread>>,
 }
 
 impl Session {
@@ -112,14 +134,32 @@ impl Session {
                 thread_id,
                 cwd,
                 model,
-            } => self.thread = ThreadState::Ready(Conversation::new(thread_id, cwd, model)),
+            } => {
+                let mut c = Conversation::new(thread_id, cwd, model);
+                // The first message was typed before the thread existed.
+                if let ThreadState::Starting {
+                    pending: Some(text),
+                    ..
+                } = &self.thread
+                {
+                    c.send_message(text.clone());
+                }
+                self.thread = ThreadState::Ready(c);
+            }
+            Event::ThreadResumed { thread, cwd, model } => {
+                self.thread = ThreadState::Ready(Conversation::from_history(
+                    thread.id,
+                    cwd,
+                    model,
+                    &thread.turns,
+                ));
+            }
             Event::ThreadFailed(error) => {
-                let cwd = match &self.thread {
-                    ThreadState::Starting { cwd } => cwd.clone(),
-                    _ => String::new(),
-                };
+                let cwd = self.cwd().unwrap_or_default().to_string();
                 self.thread = ThreadState::Failed { cwd, error };
             }
+            Event::ThreadsLoaded(threads) => self.threads = Load::Ready(threads),
+            Event::ThreadsFailed(e) => self.threads = Load::Failed(e),
             Event::TurnStarted { thread_id, turn_id } => {
                 if let Some(c) = self.conversation_mut(&thread_id) {
                     c.turn_started(turn_id);
@@ -144,9 +184,61 @@ impl Session {
         }
     }
 
-    /// The UI asks for a new thread in `cwd`.
-    pub fn start_thread(&mut self, cwd: String) {
-        self.thread = ThreadState::Starting { cwd };
+    /// A fresh, empty chat, optionally already in a folder.
+    pub fn new_chat(&mut self, cwd: Option<String>) {
+        self.thread = ThreadState::Draft { cwd };
+    }
+
+    /// The UI asks for a new thread in `cwd`, maybe with a first message.
+    pub fn start_thread(&mut self, cwd: String, pending: Option<String>) {
+        self.thread = ThreadState::Starting { cwd, pending };
+    }
+
+    /// The UI opens an earlier conversation.
+    pub fn resume(&mut self, thread: &Thread) {
+        self.thread = ThreadState::Starting {
+            cwd: thread.cwd.clone(),
+            pending: None,
+        };
+    }
+
+    /// The project folder of what's on screen, if there is one.
+    pub fn cwd(&self) -> Option<&str> {
+        match &self.thread {
+            ThreadState::Draft { cwd } => cwd.as_deref(),
+            ThreadState::Starting { cwd, .. } | ThreadState::Failed { cwd, .. } => Some(cwd),
+            ThreadState::Ready(c) => Some(&c.cwd),
+        }
+    }
+
+    /// The id of the open conversation, if any.
+    pub fn thread_id(&self) -> Option<&str> {
+        match &self.thread {
+            ThreadState::Ready(c) => Some(&c.thread_id),
+            _ => None,
+        }
+    }
+
+    /// Earlier conversations, or nothing while loading.
+    pub fn thread_list(&self) -> &[Thread] {
+        match &self.threads {
+            Load::Ready(t) => t,
+            _ => &[],
+        }
+    }
+
+    /// Project folders used by recent conversations, newest first, no repeats.
+    pub fn projects(&self, max: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in self.thread_list() {
+            if !t.cwd.is_empty() && !out.contains(&t.cwd) {
+                out.push(t.cwd.clone());
+                if out.len() == max {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// The open conversation, if its id matches. `Option<&mut ..>`: maybe
@@ -237,7 +329,7 @@ mod tests {
         assert_eq!(s.connection, Connection::Starting);
         assert_eq!(s.account, Load::Loading);
         assert_eq!(s.models, Load::Loading);
-        assert_eq!(s.thread, ThreadState::NoProject);
+        assert_eq!(s.thread, ThreadState::Draft { cwd: None });
     }
 
     #[test]
@@ -262,7 +354,7 @@ mod tests {
     #[test]
     fn thread_lifecycle() {
         let mut s = Session::default();
-        s.start_thread("/p".into());
+        s.start_thread("/p".into(), None);
         s.apply(Event::ThreadFailed("nope".into()));
         assert_eq!(
             s.thread,
@@ -271,7 +363,7 @@ mod tests {
                 error: "nope".into()
             }
         );
-        s.start_thread("/p".into());
+        s.start_thread("/p".into(), None);
         s.apply(Event::ThreadStarted {
             thread_id: "t".into(),
             cwd: "/p".into(),
@@ -287,6 +379,45 @@ mod tests {
             unreachable!()
         };
         assert!(c.entries.is_empty());
+    }
+
+    #[test]
+    fn first_message_waits_for_the_thread() {
+        let mut s = Session::default();
+        s.new_chat(Some("/p".into()));
+        assert_eq!(s.cwd(), Some("/p"));
+        s.start_thread("/p".into(), Some("hi".into()));
+        s.apply(Event::ThreadStarted {
+            thread_id: "t".into(),
+            cwd: "/p".into(),
+            model: "m".into(),
+        });
+        let ThreadState::Ready(c) = &s.thread else {
+            unreachable!()
+        };
+        assert_eq!(c.entries, vec![Entry::User("hi".into())]);
+        assert_eq!(c.turn, TurnState::Starting);
+    }
+
+    #[test]
+    fn projects_come_from_recent_threads() {
+        let mut s = Session::default();
+        let t = |id: &str, cwd: &str| Thread {
+            id: id.into(),
+            name: None,
+            preview: String::new(),
+            cwd: cwd.into(),
+            updated_at: 0,
+            turns: vec![],
+        };
+        s.apply(Event::ThreadsLoaded(vec![
+            t("1", "/a"),
+            t("2", "/b"),
+            t("3", "/a"),
+            t("4", ""),
+        ]));
+        assert_eq!(s.projects(5), vec!["/a".to_string(), "/b".to_string()]);
+        assert_eq!(s.projects(1), vec!["/a".to_string()]);
     }
 
     #[test]
