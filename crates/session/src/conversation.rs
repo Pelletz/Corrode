@@ -335,7 +335,12 @@ impl Conversation {
                 self.tokens = Some(Box::new(u.token_usage));
             }
             // Account-wide, handled by the session.
-            ServerNotification::RateLimitsUpdated(_) | ServerNotification::Other(_) => {}
+            ServerNotification::RateLimitsUpdated(_)
+            | ServerNotification::ThreadArchived(_)
+            | ServerNotification::ThreadUnarchived(_)
+            | ServerNotification::ThreadNameUpdated(_)
+            | ServerNotification::AccountLoginCompleted(_)
+            | ServerNotification::Other(_) => {}
         }
     }
 

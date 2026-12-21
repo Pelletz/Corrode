@@ -66,7 +66,7 @@ The protocol types are written by hand and only cover what Corrode uses. Tests c
 | **0.1** Protocol | App-server process, handshake, account and model list, schema-checked types, CI | ✅ |
 | **0.2** Conversations | Threads, streaming answers, command output, interrupting turns | ✅ |
 | **0.3** Approvals | Approval cards for commands and file changes, diff view, access levels, context and rate-limit usage | ✅ |
-| **0.4** Threads | Resume, delete, rename and archive threads; sign-in inside the app | 🚧 |
+| **0.4** Threads | Resume, delete, rename and archive threads; sign-in inside the app | ✅ |
 | **0.5** Release | Signed macOS build, then Linux and Windows | ⏳ |
 
 ## Building from source

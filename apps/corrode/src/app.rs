@@ -48,6 +48,9 @@ pub struct CorrodeApp {
     flight: Option<(egui::Rect, f64)>,
     /// The chat waiting for "really delete?".
     confirm_delete: Option<Thread>,
+    /// The chat waiting for a new name.
+    rename_thread: Option<Thread>,
+    rename_text: String,
     /// "Give Codex full access?" is open.
     confirm_full: bool,
 }
@@ -74,6 +77,11 @@ enum Action {
     Copy(String),
     /// Right-click → "Delete chat": ask first.
     AskDelete(Thread),
+    AskRename(Thread),
+    Archive(Thread),
+    Unarchive(Thread),
+    Login,
+    Logout,
     /// The user answered an approval card.
     Answer(RequestId, ApprovalDecision),
     /// A new access level from the chip. Full access asks first.
@@ -98,6 +106,8 @@ impl CorrodeApp {
             welcome_ghost: None,
             flight: None,
             confirm_delete: None,
+            rename_thread: None,
+            rename_text: String::new(),
             confirm_full: false,
         }
     }
@@ -120,6 +130,18 @@ impl CorrodeApp {
             Action::Stop => self.stop(),
             Action::Copy(text) => ctx.copy_text(text),
             Action::AskDelete(thread) => self.confirm_delete = Some(thread),
+            Action::AskRename(thread) => {
+                self.rename_text = thread.title().to_string();
+                self.rename_thread = Some(thread);
+            }
+            Action::Archive(thread) => self.backend.send(Command::Archive {
+                thread_id: thread.id,
+            }),
+            Action::Unarchive(thread) => self.backend.send(Command::Unarchive {
+                thread_id: thread.id,
+            }),
+            Action::Login => self.backend.send(Command::Login),
+            Action::Logout => self.backend.send(Command::Logout),
             Action::Answer(id, decision) => self.answer(&id, decision),
             Action::SetAccess(Access::Full) => self.confirm_full = true,
             Action::SetAccess(access) => self.session.access = access,
@@ -200,6 +222,68 @@ impl CorrodeApp {
                 thread_id: c.thread_id.clone(),
                 turn_id: turn_id.clone(),
             });
+        }
+    }
+
+    /// Rename an existing chat in a small modal, in the same visual language
+    /// as delete and full-access confirmations.
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(thread) = self.rename_thread.clone() else {
+            return;
+        };
+        let mut answer = None;
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::same(20));
+        let response = egui::Modal::new(Id::unique("rename-chat"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(RichText::new("Rename chat").size(18.0).color(theme::TEXT));
+                ui.add_space(10.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.rename_text)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Chat name"),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save = widgets::chip(
+                        ui,
+                        RichText::new("Save").color(egui::Color32::from_rgb(35, 25, 28)),
+                        true,
+                    );
+                    if save.clicked()
+                        || (response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        answer = Some(true);
+                    }
+                    if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if response.response.clicked_elsewhere() {
+            answer = Some(false);
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                let name = self.rename_text.trim().to_string();
+                if !name.is_empty() {
+                    self.backend.send(Command::Rename {
+                        thread_id: thread.id,
+                        name,
+                    });
+                }
+                self.rename_thread = None;
+            }
+            Some(false) => self.rename_thread = None,
+            None => {}
         }
     }
 
@@ -433,7 +517,8 @@ impl eframe::App for CorrodeApp {
 
         let mut actions = Vec::new();
         // Esc stops Codex, unless it's closing the delete dialog.
-        let dialog_open = self.confirm_delete.is_some() || self.confirm_full;
+        let dialog_open =
+            self.confirm_delete.is_some() || self.confirm_full || self.rename_thread.is_some();
         if ui.input(|i| i.key_pressed(Key::Escape)) && !dialog_open {
             actions.push(Action::Stop);
         }
@@ -549,6 +634,7 @@ impl eframe::App for CorrodeApp {
         }
 
         self.confirm_delete_dialog(ui.ctx());
+        self.rename_dialog(ui.ctx());
         self.confirm_full_dialog(ui.ctx());
 
         let ctx = ui.ctx().clone();
@@ -579,7 +665,7 @@ fn sidebar(
             top: 8,
             bottom: 0,
         }))
-        .show(ui, |ui| status(ui, session));
+        .show(ui, |ui| status(ui, session, actions));
 
     let logo_hovered = ui
         .horizontal(|ui| {
@@ -644,6 +730,24 @@ fn sidebar(
                     }
                     // Right-click: a small menu for this chat.
                     widgets::menu(&row).show(|ui| {
+                        if widgets::menu_item(ui, Icon::Pencil, "Rename", theme::WEAK).clicked() {
+                            actions.push(Action::AskRename(thread.clone()));
+                            ui.close();
+                        }
+                        let archived = thread.archived;
+                        let (icon, label) = if archived {
+                            (Icon::Archive, "Unarchive")
+                        } else {
+                            (Icon::Archive, "Archive")
+                        };
+                        if widgets::menu_item(ui, icon, label, theme::WEAK).clicked() {
+                            if archived {
+                                actions.push(Action::Unarchive(thread.clone()));
+                            } else {
+                                actions.push(Action::Archive(thread.clone()));
+                            }
+                            ui.close();
+                        }
                         if widgets::menu_item(ui, Icon::Trash, "Delete chat", theme::DANGER)
                             .clicked()
                         {
@@ -666,7 +770,7 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-fn status(ui: &mut egui::Ui, session: &Session) {
+fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         let (color, text, hover) = match &session.connection {
@@ -699,8 +803,23 @@ fn status(ui: &mut egui::Ui, session: &Session) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
                 // The email only shows on hover, so screenshots stay clean.
-                ui.label(RichText::new(account_short(a)).small().color(theme::WEAK))
+                let account = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(account_short(a)).small().color(theme::WEAK),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(6),
+                    )
                     .on_hover_text(account_label(a));
+                if account.clicked() {
+                    if a.account.is_some() {
+                        actions.push(Action::Logout);
+                    } else {
+                        actions.push(Action::Login);
+                    }
+                }
             });
         }
     });

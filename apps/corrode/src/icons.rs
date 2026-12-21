@@ -8,6 +8,8 @@ use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Plus,
+    Pencil,
+    Archive,
     Folder,
     Trash,
     Copy,
@@ -45,6 +47,22 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Plus => vec![
             line(&[(7.0, 2.0), (7.0, 12.0)]),
             line(&[(2.0, 7.0), (12.0, 7.0)]),
+        ],
+        Icon::Pencil => vec![
+            closed(&[
+                (3.0, 11.0),
+                (4.0, 7.5),
+                (10.5, 1.0),
+                (13.0, 3.5),
+                (6.5, 10.0),
+            ]),
+            line(&[(4.0, 7.5), (6.5, 10.0)]),
+            line(&[(2.0, 13.0), (5.0, 12.0)]),
+        ],
+        Icon::Archive => vec![
+            closed(&[(2.0, 3.0), (12.0, 3.0), (12.0, 12.0), (2.0, 12.0)]),
+            line(&[(1.0, 2.0), (13.0, 2.0), (13.0, 5.0), (1.0, 5.0), (1.0, 2.0)]),
+            line(&[(5.0, 8.0), (9.0, 8.0)]),
         ],
         Icon::Folder => vec![closed(&[
             (1.5, 3.0),
