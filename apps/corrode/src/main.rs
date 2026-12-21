@@ -8,6 +8,10 @@
 
 mod app;
 mod backend;
+mod fonts;
+mod markdown;
+mod theme;
+mod widgets;
 
 use eframe::egui;
 
@@ -15,8 +19,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Corrode")
-            .with_inner_size([760.0, 640.0])
-            .with_min_inner_size([420.0, 320.0]),
+            .with_inner_size([1100.0, 760.0])
+            .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
     eframe::run_native(

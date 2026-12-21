@@ -1,34 +1,55 @@
-//! The window: top bar, conversation and composer.
+//! The window: sidebar, conversation and composer.
 //!
 //! egui is an "immediate mode" GUI: `ui()` runs every frame and simply draws
 //! the current state. There are no widget objects to keep in sync; a button
 //! is just `if ui.button("Send").clicked() { ... }`.
 
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
-use corrode_protocol::CommandStatus;
+use corrode_protocol::{CommandStatus, Thread};
 use corrode_session::{
-    Connection, Conversation, Entry, Load, Session, ThreadState, TurnState, account_label,
+    Connection, Conversation, Entry, Event, Load, Session, ThreadState, TurnState, account_label,
     account_short, codex_version,
 };
-use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
+use eframe::egui::{self, Align, Id, Key, KeyboardShortcut, Layout, Modifiers, RichText};
 
 use crate::backend::{Backend, Command};
+use crate::widgets::{self, BoxStyle};
+use crate::{markdown, theme};
+
+/// How long switching between chats takes, in seconds.
+const VIEW_FADE: f64 = 0.18;
 
 pub struct CorrodeApp {
     session: Session,
     /// Events from the background thread. `std::sync::mpsc` because the GUI
     /// side is not async: we take whatever has arrived each frame.
-    events: Receiver<corrode_session::Event>,
+    events: Receiver<Event>,
     backend: Backend,
     /// Text in the message box.
     composer: String,
     /// Model for the next chat; `None` = the server's default.
     model: Option<String>,
+    /// What's on screen, and since when. Used to fade in a new view.
+    view: (String, f64),
+}
+
+/// What the user clicked this frame. Collected while drawing and handled
+/// afterwards, because while drawing we only borrow the session to read it.
+enum Action {
+    NewChat(Option<String>),
+    ChooseFolder,
+    Resume(Thread),
+    Send,
+    Stop,
+    Copy(String),
 }
 
 impl CorrodeApp {
     pub fn new(ctx: egui::Context) -> Self {
+        crate::fonts::install(&ctx);
+        theme::apply(&ctx);
         let (events_tx, events_rx) = channel();
         CorrodeApp {
             session: Session::default(),
@@ -36,46 +57,59 @@ impl CorrodeApp {
             backend: Backend::start(events_tx, ctx),
             composer: String::new(),
             model: None,
+            view: (String::new(), 0.0),
         }
     }
 
-    fn connected(&self) -> bool {
-        matches!(self.session.connection, Connection::Connected(_))
-    }
-
-    /// Start a new conversation in `cwd`.
-    fn start_thread(&mut self, cwd: String) {
-        self.session.start_thread(cwd.clone());
-        self.backend.send(Command::StartThread {
-            cwd,
-            model: self.model.clone(),
-        });
-    }
-
-    /// Open the system's folder picker. It blocks until the user picks or
-    /// cancels, which is fine for a dialog.
-    fn choose_folder(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose a project folder")
-            .pick_folder()
-        {
-            self.start_thread(path.to_string_lossy().into_owned());
+    fn handle(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::NewChat(cwd) => self.session.new_chat(cwd),
+            Action::ChooseFolder => {
+                if let Some(path) = pick_folder() {
+                    self.session.new_chat(Some(path));
+                }
+            }
+            Action::Resume(thread) => {
+                self.session.resume(&thread);
+                self.backend.send(Command::Resume {
+                    thread_id: thread.id,
+                });
+            }
+            Action::Send => self.send(),
+            Action::Stop => self.stop(),
+            Action::Copy(text) => ctx.copy_text(text),
         }
     }
 
-    fn send_message(&mut self) {
+    fn send(&mut self) {
         let text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
         }
-        if let ThreadState::Ready(c) = &mut self.session.thread
-            && c.send_message(text.clone())
-        {
-            self.backend.send(Command::SendMessage {
-                thread_id: c.thread_id.clone(),
-                text,
-            });
-            self.composer.clear();
+        match &mut self.session.thread {
+            // A new chat: start the thread, the message follows right after.
+            ThreadState::Draft { cwd } => {
+                let Some(cwd) = cwd.clone().or_else(pick_folder) else {
+                    return; // no folder, nothing to do
+                };
+                self.session.start_thread(cwd.clone(), Some(text.clone()));
+                self.backend.send(Command::StartThread {
+                    cwd,
+                    model: self.model.clone(),
+                    first_message: Some(text),
+                });
+                self.composer.clear();
+            }
+            ThreadState::Ready(c) => {
+                if c.send_message(text.clone()) {
+                    self.backend.send(Command::SendMessage {
+                        thread_id: c.thread_id.clone(),
+                        text,
+                    });
+                    self.composer.clear();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -89,6 +123,37 @@ impl CorrodeApp {
             });
         }
     }
+
+    fn busy(&self) -> bool {
+        matches!(&self.session.thread, ThreadState::Ready(c) if c.is_busy())
+    }
+
+    /// A name for what's on screen. When it changes, the new view fades in.
+    fn view_key(&self) -> String {
+        match &self.session.thread {
+            ThreadState::Draft { cwd } => format!("draft:{}", cwd.as_deref().unwrap_or("")),
+            ThreadState::Starting { .. } => "starting".into(),
+            ThreadState::Ready(c) => format!("thread:{}", c.thread_id),
+            ThreadState::Failed { .. } => "failed".into(),
+        }
+    }
+
+    /// 0 → 1 over `VIEW_FADE` seconds after the view changed, eased out.
+    /// Also says whether the view changed in this very frame.
+    fn view_progress(&mut self, ctx: &egui::Context) -> (f32, bool) {
+        let now = ctx.input(|i| i.time);
+        let key = self.view_key();
+        let changed = key != self.view.0;
+        if changed {
+            self.view = (key, now);
+        }
+        let t = ((now - self.view.1) / VIEW_FADE).clamp(0.0, 1.0) as f32;
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        // "Ease out": fast at first, gentle at the end. Feels snappy.
+        (egui::emath::easing::cubic_out(t), changed)
+    }
 }
 
 impl eframe::App for CorrodeApp {
@@ -97,268 +162,491 @@ impl eframe::App for CorrodeApp {
         for event in self.events.try_iter() {
             self.session.apply(event);
         }
+        // While Codex works, redraw every second so "Thinking… 5s" counts up.
+        if self.busy() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        let (fade, just_opened) = self.view_progress(ui.ctx());
 
-        // Esc stops a running turn.
+        let mut actions = Vec::new();
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.stop();
+            actions.push(Action::Stop);
         }
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::left("sidebar")
+            .exact_size(260.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(10, 14)),
+            )
+            .show(ui, |ui| sidebar(ui, &self.session, &mut actions));
 
-        if matches!(self.session.thread, ThreadState::Ready(_)) {
-            egui::Panel::bottom("composer").show(ui, |ui| self.composer(ui));
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| match &self.session.thread {
-            ThreadState::NoProject => self.welcome(ui),
-            ThreadState::Starting { cwd } => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Starting a conversation in {}", short_path(cwd)));
+        egui::Panel::bottom("composer")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 16,
+                        top: 6,
+                        bottom: 16,
+                    }),
+            )
+            .show(ui, |ui| {
+                column(ui, |ui| {
+                    composer(
+                        ui,
+                        &self.session,
+                        &mut self.composer,
+                        &mut self.model,
+                        &mut actions,
+                    )
                 });
-            }
-            ThreadState::Failed { cwd, error } => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if !cwd.is_empty() && ui.button("Try again").clicked() {
-                    let cwd = cwd.clone();
-                    self.start_thread(cwd);
-                }
-            }
-            ThreadState::Ready(c) => conversation(ui, c),
-        });
-    }
-}
+            });
 
-impl CorrodeApp {
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Corrode").strong());
-            ui.separator();
-            connection_status(ui, &self.session.connection);
-
-            // Everything after this sits at the right edge.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match &self.session.account {
-                    Load::Loading => {
-                        ui.spinner();
-                    }
-                    Load::Ready(a) => {
-                        // The email only shows on hover, so screenshots stay clean.
-                        ui.label(account_short(a)).on_hover_text(account_label(a));
-                    }
-                    Load::Failed(e) => {
-                        ui.colored_label(ui.visuals().error_fg_color, "Account unknown")
-                            .on_hover_text(e);
-                    }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(ui, |ui| {
+                // The new view fades in and slides up a little.
+                ui.multiply_opacity(fade);
+                ui.add_space((1.0 - fade) * 10.0);
+                match &self.session.thread {
+                    ThreadState::Draft { .. } => welcome(ui),
+                    ThreadState::Starting { cwd, pending } => column(ui, |ui| {
+                        ui.add_space(28.0);
+                        if let Some(text) = pending {
+                            user_bubble(ui, text);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!("Opening {}", folder_name(cwd)))
+                                    .color(theme::WEAK),
+                            );
+                        });
+                    }),
+                    ThreadState::Failed { cwd, error } => column(ui, |ui| {
+                        ui.add_space(28.0);
+                        notice(ui, error, true);
+                        if !cwd.is_empty()
+                            && widgets::chip(ui, RichText::new("Try again"), true).clicked()
+                        {
+                            actions.push(Action::NewChat(Some(cwd.clone())));
+                        }
+                    }),
+                    ThreadState::Ready(c) => conversation(ui, c, just_opened, &mut actions),
                 }
             });
-        });
 
-        ui.horizontal(|ui| {
-            let connected = self.connected();
-            let folder = match &self.session.thread {
-                ThreadState::Starting { cwd } | ThreadState::Failed { cwd, .. } => {
-                    Some(cwd.clone())
-                }
-                ThreadState::Ready(c) => Some(c.cwd.clone()),
-                ThreadState::NoProject => None,
-            };
-            if let Some(folder) = &folder {
-                ui.label("📁").on_hover_text(folder);
-                ui.label(short_path(folder)).on_hover_text(folder);
-            }
-            if ui
-                .add_enabled(connected, egui::Button::new("Choose folder…"))
-                .clicked()
-            {
-                self.choose_folder();
-            }
-            if let ThreadState::Ready(c) = &self.session.thread {
-                let (cwd, busy) = (c.cwd.clone(), c.is_busy());
-                if ui
-                    .add_enabled(!busy, egui::Button::new("New chat"))
-                    .on_hover_text("Start a fresh conversation in this folder")
-                    .clicked()
-                {
-                    self.start_thread(cwd);
-                }
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.model_picker(ui);
-            });
-        });
-        ui.add_space(4.0);
-    }
-
-    fn model_picker(&mut self, ui: &mut egui::Ui) {
-        let models = self.session.model_list().to_vec();
-        if models.is_empty() {
-            return;
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            self.handle(&ctx, action);
         }
-        let name_of = |id: &str| {
-            models
-                .iter()
-                .find(|m| m.id == id)
-                .map_or(id.to_string(), |m| m.display_name.clone())
-        };
-        let default_name = models
-            .iter()
-            .find(|m| m.is_default)
-            .map(|m| m.display_name.clone())
-            .unwrap_or_else(|| "Default".into());
-        let selected = match &self.model {
-            Some(id) => name_of(id),
-            None => default_name.clone(),
-        };
-        egui::ComboBox::from_id_salt("model")
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.model, None, format!("{default_name} (default)"));
-                for m in models.iter().filter(|m| !m.is_default && !m.hidden) {
-                    ui.selectable_value(&mut self.model, Some(m.id.clone()), &m.display_name)
-                        .on_hover_text(&m.description);
-                }
-            })
-            .response
-            .on_hover_text("Model for the next chat");
-    }
-
-    fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
-            ui.heading("Choose a project folder");
-            ui.add_space(4.0);
-            ui.label("Codex works inside this folder.");
-            ui.label(
-                RichText::new(
-                    "For now it can only read files there. Editing comes with approvals.",
-                )
-                .weak(),
-            );
-            ui.add_space(12.0);
-            if ui
-                .add_enabled(self.connected(), egui::Button::new("Choose folder…"))
-                .clicked()
-            {
-                self.choose_folder();
-            }
-        });
-    }
-
-    fn composer(&mut self, ui: &mut egui::Ui) {
-        let busy = matches!(&self.session.thread, ThreadState::Ready(c) if c.is_busy());
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let button_width = 70.0;
-            let edit = egui::TextEdit::multiline(&mut self.composer)
-                .hint_text("Message Codex · Enter to send, Shift+Enter for a new line")
-                .desired_rows(2)
-                .desired_width(ui.available_width() - button_width)
-                // Shift+Enter makes a new line; plain Enter is ours (send).
-                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-            let response = ui.add(edit);
-            let enter = response.has_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
-
-            if busy {
-                if ui.button("Stop").on_hover_text("Esc").clicked() {
-                    self.stop();
-                }
-            } else {
-                let can_send = !self.composer.trim().is_empty();
-                if (ui
-                    .add_enabled(can_send, egui::Button::new("Send"))
-                    .clicked()
-                    || enter)
-                    && can_send
-                {
-                    self.send_message();
-                    response.request_focus();
-                }
-            }
-        });
-        ui.add_space(6.0);
     }
 }
 
-fn connection_status(ui: &mut egui::Ui, connection: &Connection) {
-    let (color, text, hover) = match connection {
-        Connection::Starting => (Color32::GRAY, "Starting…".to_string(), String::new()),
-        Connection::Connected(info) => (
-            Color32::from_rgb(80, 180, 100),
-            match codex_version(info) {
-                Some(v) => format!("Connected · Codex {v}"),
-                None => "Connected".into(),
-            },
-            info.user_agent.clone(),
-        ),
-        Connection::Failed(e) => (
-            ui.visuals().error_fg_color,
-            "Not connected".into(),
-            e.clone(),
-        ),
-        Connection::Disconnected => (
-            ui.visuals().warn_fg_color,
-            "App-server stopped".into(),
-            "Restart Corrode to reconnect.".into(),
-        ),
-    };
-    let response = ui.label(RichText::new("●").color(color)) | ui.label(text);
-    if !hover.is_empty() {
-        response.on_hover_text(hover);
-    }
-    // Show connection errors in full, they're the first thing to fix.
-    if let Connection::Failed(e) = connection {
-        ui.colored_label(ui.visuals().error_fg_color, e);
-    }
-}
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
 
-fn conversation(ui: &mut egui::Ui, c: &Conversation) {
+fn sidebar(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
+    // Status sits at the bottom; panels inside the sidebar keep it there and
+    // give the list above whatever height is left.
+    egui::Panel::bottom("sidebar_status")
+        .frame(egui::Frame::new().inner_margin(egui::Margin {
+            left: 0,
+            right: 0,
+            top: 8,
+            bottom: 0,
+        }))
+        .show(ui, |ui| status(ui, session));
+
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new("●").color(theme::ACCENT).size(16.0));
+        ui.label(RichText::new("Corrode").size(18.0).color(theme::TEXT));
+    });
+    ui.add_space(12.0);
+
+    let connected = matches!(session.connection, Connection::Connected(_));
+    let new_chat = widgets::boxed_row(ui, 34.0, BoxStyle::CARD, false, connected, |ui| {
+        ui.label(RichText::new("✏").color(theme::WEAK));
+        ui.label(RichText::new("New chat").color(theme::TEXT));
+    });
+    if new_chat.clicked() {
+        actions.push(Action::NewChat(session.cwd().map(String::from)));
+    }
+
+    section(ui, "Projects");
+    let projects = session.projects(5);
+    for project in &projects {
+        let name = folder_name(project);
+        // Two folders with the same name: show the parent folder too.
+        let twin = projects.iter().filter(|p| folder_name(p) == name).count() > 1;
+        let selected = matches!(session.thread, ThreadState::Draft { .. })
+            && session.cwd() == Some(project.as_str());
+        let row = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
+            ui.label(RichText::new("📁").color(theme::WEAK));
+            ui.add(egui::Label::new(RichText::new(&name).color(theme::TEXT)).truncate());
+            if twin {
+                ui.add(
+                    egui::Label::new(RichText::new(parent_name(project)).color(theme::WEAK))
+                        .truncate(),
+                );
+            }
+        });
+        if row.on_hover_text(short_path(project)).clicked() {
+            actions.push(Action::NewChat(Some(project.clone())));
+        }
+    }
+    let add = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, false, connected, |ui| {
+        ui.label(RichText::new("＋").color(theme::WEAK));
+        ui.label(RichText::new("Add folder…").color(theme::WEAK));
+    });
+    if add.clicked() {
+        actions.push(Action::ChooseFolder);
+    }
+
+    section(ui, "Recent");
     egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| match &session.threads {
+            Load::Loading if connected => {
+                ui.add_space(4.0);
+                ui.spinner();
+            }
+            Load::Failed(e) => {
+                ui.label(RichText::new("  Could not load chats").color(theme::WEAK))
+                    .on_hover_text(e);
+            }
+            _ if session.thread_list().is_empty() => {
+                ui.label(RichText::new("  No chats yet").color(theme::WEAK));
+            }
+            _ => {
+                for thread in session.thread_list() {
+                    let selected = session.thread_id() == Some(thread.id.as_str());
+                    let row =
+                        widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
+                            if selected {
+                                ui.label(RichText::new("▍").color(theme::ACCENT));
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(thread.title()).color(theme::TEXT))
+                                    .truncate(),
+                            );
+                        });
+                    if row.on_hover_text(short_path(&thread.cwd)).clicked() && !selected {
+                        actions.push(Action::Resume(thread.clone()));
+                    }
+                }
+            }
+        });
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(16.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(RichText::new(title).small().color(theme::WEAK));
+    });
+    ui.add_space(2.0);
+}
+
+fn status(ui: &mut egui::Ui, session: &Session) {
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        let (color, text, hover) = match &session.connection {
+            Connection::Starting => (theme::WEAK, "Starting…".to_string(), String::new()),
+            Connection::Connected(info) => (
+                theme::GREEN,
+                codex_version(info).map_or("Connected".into(), |v| format!("Codex {v}")),
+                info.user_agent.clone(),
+            ),
+            Connection::Failed(e) => (
+                ui.visuals().error_fg_color,
+                "Not connected".into(),
+                e.clone(),
+            ),
+            Connection::Disconnected => (
+                ui.visuals().warn_fg_color,
+                "App-server stopped".into(),
+                "Restart Corrode to reconnect.".into(),
+            ),
+        };
+        let r = ui.label(RichText::new("●").small().color(color))
+            | ui.label(RichText::new(text).small().color(theme::WEAK));
+        if !hover.is_empty() {
+            r.on_hover_text(hover);
+        }
+        if let Load::Ready(a) = &session.account {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                // The email only shows on hover, so screenshots stay clean.
+                ui.label(RichText::new(account_short(a)).small().color(theme::WEAK))
+                    .on_hover_text(account_label(a));
+            });
+        }
+    });
+    if let Connection::Failed(e) = &session.connection {
+        ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main area
+// ---------------------------------------------------------------------------
+
+/// A centered column of at most `COLUMN_WIDTH`, like a page.
+fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let full = ui.available_rect_before_wrap();
+    let width = (full.width() - 48.0).clamp(120.0, theme::COLUMN_WIDTH);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(full.center().x - width / 2.0, full.top()),
+        egui::vec2(width, full.height().max(0.0)),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+        add,
+    )
+    .inner
+}
+
+fn welcome(ui: &mut egui::Ui) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.38);
+        ui.label(RichText::new("●").color(theme::ACCENT).size(34.0));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("What are we building?")
+                .size(28.0)
+                .color(theme::TEXT),
+        );
+    });
+}
+
+/// The user's message: a rounded bubble on the right that fits its text.
+fn user_bubble(ui: &mut egui::Ui, text: &str) {
+    let padding = egui::vec2(16.0, 10.0);
+    let max_text = ui.available_width() * 0.72 - padding.x * 2.0;
+    let galley = ui.painter().layout(
+        text.to_string(),
+        egui::FontId::proportional(15.0),
+        egui::Color32::WHITE,
+        max_text,
+    );
+    let size = galley.size() + padding * 2.0;
+    let (row, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), size.y),
+        egui::Sense::hover(),
+    );
+    let bubble = egui::Rect::from_min_size(egui::pos2(row.right() - size.x, row.top()), size);
+    ui.painter().rect_filled(bubble, 18.0, theme::BUBBLE);
+    ui.painter()
+        .galley(bubble.min + padding, galley, egui::Color32::WHITE);
+    ui.add_space(20.0);
+}
+
+fn conversation(ui: &mut egui::Ui, c: &Conversation, just_opened: bool, actions: &mut Vec<Action>) {
+    // Each chat has its own scroll position, so switching never slides
+    // from where the previous chat was.
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(("chat", &c.thread_id))
         .auto_shrink(false)
         // Follow new text as it streams in, unless the user scrolled up.
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
+        .stick_to_bottom(true);
+    if just_opened {
+        // Open at the latest message, without scrolling there visibly.
+        area = area.vertical_scroll_offset(1.0e9);
+    }
+    area.show(ui, |ui| {
+        column(ui, |ui| {
+            ui.add_space(28.0);
             if c.entries.is_empty() {
                 ui.label(
                     RichText::new(format!(
-                        "Ask Codex something about {}. Model: {}",
-                        short_path(&c.cwd),
-                        c.model
+                        "Ask Codex something about {}.",
+                        folder_name(&c.cwd)
                     ))
-                    .weak(),
+                    .color(theme::WEAK),
                 );
             }
-            for entry in &c.entries {
-                entry_ui(ui, entry);
-                ui.add_space(8.0);
+            let groups = turn_groups(&c.entries);
+            let last = groups.len().saturating_sub(1);
+            for (i, group) in groups.into_iter().enumerate() {
+                let running = i == last && c.is_busy();
+                turn_ui(ui, &c.thread_id, i, group, running, c, actions);
             }
-            if c.is_busy() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    let text = c.status_line.as_deref().unwrap_or("Codex is working…");
-                    ui.label(RichText::new(text).weak());
-                });
-            }
+            ui.add_space(20.0);
         });
+    });
 }
 
-fn entry_ui(ui: &mut egui::Ui, entry: &Entry) {
-    match entry {
-        Entry::User(text) => {
-            egui::Frame::group(ui.style())
-                .fill(ui.visuals().faint_bg_color)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("You").small().weak());
-                    ui.add(egui::Label::new(text).selectable(true));
-                });
+/// The entries of one turn: the user's message and what followed it.
+struct TurnGroup<'a> {
+    user: Option<&'a str>,
+    rest: &'a [Entry],
+}
+
+/// Split the flat list of entries at each user message.
+fn turn_groups(entries: &[Entry]) -> Vec<TurnGroup<'_>> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for (i, e) in entries.iter().enumerate() {
+        if let Entry::User(_) = e
+            && i > start
+        {
+            groups.push(make_group(&entries[start..i]));
+            start = i;
         }
+    }
+    if start < entries.len() {
+        groups.push(make_group(&entries[start..]));
+    }
+    groups
+}
+
+fn make_group(entries: &[Entry]) -> TurnGroup<'_> {
+    match entries.first() {
+        Some(Entry::User(text)) => TurnGroup {
+            user: Some(text),
+            rest: &entries[1..],
+        },
+        _ => TurnGroup {
+            user: None,
+            rest: entries,
+        },
+    }
+}
+
+fn turn_ui(
+    ui: &mut egui::Ui,
+    thread_id: &str,
+    index: usize,
+    group: TurnGroup<'_>,
+    running: bool,
+    c: &Conversation,
+    actions: &mut Vec<Action>,
+) {
+    if let Some(text) = group.user {
+        user_bubble(ui, text);
+    }
+    let duration = group.rest.iter().find_map(|e| match e {
+        Entry::TurnDone { duration_ms } => Some(*duration_ms),
+        _ => None,
+    });
+    // The last agent message is the answer; everything before it is work.
+    let answer = if running {
+        None
+    } else {
+        group
+            .rest
+            .iter()
+            .rposition(|e| matches!(e, Entry::Agent { .. }))
+    };
+    let work: Vec<&Entry> = group
+        .rest
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            Some(*i) != answer && matches!(e, Entry::Agent { .. } | Entry::Command { .. })
+        })
+        .map(|(_, e)| e)
+        .collect();
+
+    if running {
+        for e in &work {
+            work_ui(ui, e);
+        }
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let secs = c.elapsed_secs().unwrap_or(0);
+            let text = c
+                .status_line
+                .clone()
+                .unwrap_or_else(|| format!("Thinking… {secs}s"));
+            ui.label(RichText::new(text).color(theme::WEAK));
+        });
+    } else if !work.is_empty() || matches!(duration, Some(Some(_))) {
+        let id = Id::unique(("work", thread_id, index));
+        let openness = widgets::openness(ui, id);
+        let label = match duration {
+            Some(Some(ms)) => format!("Worked for {}", format_duration(ms)),
+            _ => "Worked".to_string(),
+        };
+        // A compact row: text plus a chevron that turns as it opens.
+        let header = ui
+            .horizontal(|ui| {
+                let r = widgets::chip(ui, RichText::new(label).color(theme::WEAK), true);
+                widgets::chevron(ui, openness, theme::WEAK);
+                r
+            })
+            .inner;
+        if header.clicked() {
+            widgets::toggle_open(ui, id);
+        }
+        widgets::fold_out(ui, id, |ui| {
+            if work.is_empty() {
+                ui.label(RichText::new("Nothing to show.").color(theme::WEAK));
+            }
+            for e in &work {
+                work_ui(ui, e);
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    if let Some(Entry::Agent { text, .. }) = answer.map(|i| &group.rest[i]) {
+        markdown::show(ui, text, false);
+        let copy = ui
+            .horizontal(|ui| {
+                widgets::chip(ui, RichText::new("⧉ Copy").small().color(theme::WEAK), true)
+            })
+            .inner
+            .on_hover_text("Copy the answer");
+        if copy.clicked() {
+            actions.push(Action::Copy(text.clone()));
+        }
+    }
+
+    for e in group.rest {
+        if let Entry::Notice { text, is_error } = e {
+            notice(ui, text, *is_error);
+        }
+    }
+    ui.add_space(26.0);
+}
+
+/// A notice in a soft box: ⚠ for errors, ⓘ otherwise.
+fn notice(ui: &mut egui::Ui, text: &str, is_error: bool) {
+    let (icon, color) = if is_error {
+        ("⚠", ui.visuals().error_fg_color)
+    } else {
+        ("ⓘ", theme::WEAK)
+    };
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(icon).color(color));
+                ui.label(RichText::new(text).color(color));
+            });
+        });
+    ui.add_space(6.0);
+}
+
+/// One step of Codex's work: a note in between, or a command.
+fn work_ui(ui: &mut egui::Ui, entry: &Entry) {
+    match entry {
         Entry::Agent { text, .. } => {
-            ui.label(RichText::new("Codex").small().weak());
-            ui.add(egui::Label::new(text).selectable(true));
+            ui.add_space(2.0);
+            markdown::show(ui, text, true);
         }
         Entry::Command {
             item_id,
@@ -367,50 +655,283 @@ fn entry_ui(ui: &mut egui::Ui, entry: &Entry) {
             status,
             exit_code,
         } => {
-            let state = match (status, exit_code) {
-                (CommandStatus::InProgress, _) => "running…".to_string(),
-                (CommandStatus::Declined, _) => "declined".to_string(),
-                (_, Some(code)) => format!("exit {code}"),
-                (CommandStatus::Failed, None) => "failed".to_string(),
-                _ => String::new(),
+            let id = Id::unique(("cmd", item_id));
+            let open = widgets::is_open(ui, id);
+            let openness = widgets::openness(ui, id);
+            let (mark, color) = match (status, exit_code) {
+                (CommandStatus::InProgress, _) => ("running".to_string(), theme::WEAK),
+                (CommandStatus::Declined, _) => {
+                    ("declined".to_string(), ui.visuals().warn_fg_color)
+                }
+                (_, Some(0)) => ("✓".to_string(), theme::GREEN),
+                (_, Some(code)) => (format!("exit {code}"), ui.visuals().warn_fg_color),
+                (CommandStatus::Failed, None) => ("failed".to_string(), ui.visuals().warn_fg_color),
+                _ => (String::new(), theme::WEAK),
             };
-            let title = RichText::new(format!("$ {command}   {state}")).monospace();
-            egui::CollapsingHeader::new(title)
-                .id_salt(item_id)
-                .default_open(false)
-                .show(ui, |ui| {
-                    if output.is_empty() {
-                        ui.label(RichText::new("(no output)").weak());
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt(item_id)
-                            .max_height(220.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(output).monospace())
-                                        .selectable(true),
-                                );
-                            });
-                    }
+            let shown = display_command(command);
+            let row = widgets::boxed_row(ui, 34.0, BoxStyle::CARD, open, true, |ui| {
+                widgets::chevron(ui, openness, theme::WEAK);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&mark).small().color(color));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("$ {shown}"))
+                                .monospace()
+                                .color(theme::TEXT),
+                        )
+                        .truncate(),
+                    );
                 });
+            });
+            if row.on_hover_text(command).clicked() {
+                widgets::toggle_open(ui, id);
+            }
+            widgets::fold_out(ui, id, |ui| {
+                if output.trim().is_empty() {
+                    ui.label(RichText::new("  (no output)").color(theme::WEAK));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("out", item_id))
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            markdown::code_block(ui, "output", output.trim_end())
+                        });
+                }
+            });
+            ui.add_space(4.0);
         }
-        Entry::Notice { text, is_error } => {
-            let color = if *is_error {
-                ui.visuals().error_fg_color
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            ui.label(RichText::new(text).italics().color(color));
-        }
+        _ => {}
     }
 }
 
-/// `/Users/paul/Desktop/Corrode` → `~/Desktop/Corrode`
+fn composer(
+    ui: &mut egui::Ui,
+    session: &Session,
+    text: &mut String,
+    model: &mut Option<String>,
+    actions: &mut Vec<Action>,
+) {
+    let connected = matches!(session.connection, Connection::Connected(_));
+    let draft = matches!(session.thread, ThreadState::Draft { .. });
+    let busy = matches!(&session.thread, ThreadState::Ready(c) if c.is_busy());
+
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+        .corner_radius(18)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            let edit = egui::TextEdit::multiline(text)
+                .hint_text(RichText::new("Ask Codex anything").color(theme::WEAK))
+                // No border of its own: the card around it is the frame.
+                .frame(egui::Frame::NONE)
+                .background_color(theme::CARD)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                // Shift+Enter makes a new line; plain Enter is ours (send).
+                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+            let response = ui.add(edit);
+            let enter = response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                // Folder chip: in a new chat it picks the folder.
+                let label = match session.cwd() {
+                    Some(cwd) => format!("📁 {}", folder_name(cwd)),
+                    None => "📁 Choose folder".to_string(),
+                };
+                let chip = widgets::chip(ui, RichText::new(label).small(), draft && connected)
+                    .on_hover_text(
+                        session
+                            .cwd()
+                            .map_or("Codex works inside this folder".into(), short_path),
+                    );
+                if chip.clicked() && draft {
+                    actions.push(Action::ChooseFolder);
+                }
+                widgets::chip(
+                    ui,
+                    RichText::new("🔒 Read-only").small().color(theme::WEAK),
+                    false,
+                )
+                .on_hover_text(
+                    "Codex can read this folder but not change it. Approvals come next.",
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_send = connected && !busy && !text.trim().is_empty();
+                    if busy {
+                        if widgets::round_button(ui, "■", true)
+                            .on_hover_text("Stop (Esc)")
+                            .clicked()
+                        {
+                            actions.push(Action::Stop);
+                        }
+                    } else if (widgets::round_button(ui, "↑", can_send)
+                        .on_hover_text("Send (Enter) · new line with Shift+Enter")
+                        .clicked()
+                        || enter)
+                        && can_send
+                    {
+                        actions.push(Action::Send);
+                        response.request_focus();
+                    }
+                    ui.add_space(4.0);
+                    if draft {
+                        model_picker(ui, session, model);
+                    } else if let ThreadState::Ready(c) = &session.thread {
+                        ui.label(
+                            RichText::new(model_name(session, &c.model))
+                                .small()
+                                .color(theme::WEAK),
+                        );
+                    }
+                });
+            });
+        });
+}
+
+fn model_picker(ui: &mut egui::Ui, session: &Session, model: &mut Option<String>) {
+    let models = session.model_list();
+    if models.is_empty() {
+        return;
+    }
+    let default_name = models
+        .iter()
+        .find(|m| m.is_default)
+        .map_or("Default".to_string(), |m| m.display_name.clone());
+    let selected = match model {
+        Some(id) => model_name(session, id),
+        None => default_name.clone(),
+    };
+    egui::ComboBox::from_id_salt("model")
+        .selected_text(RichText::new(selected).small())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(model, None, format!("{default_name} (default)"));
+            for m in models.iter().filter(|m| !m.is_default && !m.hidden) {
+                ui.selectable_value(model, Some(m.id.clone()), &m.display_name)
+                    .on_hover_text(&m.description);
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn pick_folder() -> Option<String> {
+    // The system's folder dialog. It blocks until the user picks or cancels,
+    // which is fine for a dialog.
+    rfd::FileDialog::new()
+        .set_title("Choose a project folder")
+        .pick_folder()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn model_name(session: &Session, id: &str) -> String {
+    session
+        .model_list()
+        .iter()
+        .find(|m| m.id == id || m.model == id)
+        .map_or(id.to_string(), |m| m.display_name.clone())
+}
+
+/// `/Users/paul/Developer/Corrode` → `~/Developer/Corrode`
 fn short_path(path: &str) -> String {
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && path.starts_with(&home) => {
             format!("~{}", &path[home.len()..])
         }
         _ => path.to_string(),
+    }
+}
+
+/// `/Users/paul/Developer/Corrode` → `Corrode`
+fn folder_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map_or(path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// `/Users/paul/Desktop/test` → `Desktop`
+fn parent_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .parent()
+        .map(|p| folder_name(&p.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+/// `8000` → `8s`, `95000` → `1m 35s`
+fn format_duration(ms: i64) -> String {
+    let secs = (ms / 1000).max(1);
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// Codex wraps commands in a shell: `/bin/zsh -lc "ls -la"`. Show `ls -la`.
+fn display_command(command: &str) -> String {
+    for marker in [" -lc ", " -c "] {
+        if let Some(pos) = command.find(marker)
+            && !command[..pos].contains(' ')
+        {
+            let inner = command[pos + marker.len()..].trim();
+            let unquoted = inner
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(inner);
+            return unquoted.to_string();
+        }
+    }
+    command.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_the_shell_wrapper() {
+        assert_eq!(
+            display_command(r#"/bin/zsh -lc "printf 'test' > test.txt""#),
+            "printf 'test' > test.txt"
+        );
+        assert_eq!(display_command("bash -c 'ls -la'"), "ls -la");
+        assert_eq!(display_command("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(8000), "8s");
+        assert_eq!(format_duration(95000), "1m 35s");
+        assert_eq!(format_duration(10), "1s");
+    }
+
+    #[test]
+    fn folder_names() {
+        assert_eq!(folder_name("/Users/p/Desktop/test"), "test");
+        assert_eq!(parent_name("/Users/p/Desktop/test"), "Desktop");
+    }
+
+    #[test]
+    fn groups_turns() {
+        let entries = vec![
+            Entry::User("a".into()),
+            Entry::Agent {
+                item_id: "1".into(),
+                text: "x".into(),
+            },
+            Entry::TurnDone { duration_ms: None },
+            Entry::User("b".into()),
+        ];
+        let groups = turn_groups(&entries);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].user, Some("a"));
+        assert_eq!(groups[0].rest.len(), 2);
+        assert_eq!(groups[1].rest.len(), 0);
     }
 }

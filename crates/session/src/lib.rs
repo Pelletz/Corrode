@@ -228,10 +228,14 @@ impl Session {
     }
 
     /// Project folders used by recent conversations, newest first, no repeats.
+    ///
+    /// Leaves out the scratch folders the Codex app makes for chats without a
+    /// project (`~/Documents/Codex/<date>/<slug>`).
     pub fn projects(&self, max: usize) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for t in self.thread_list() {
-            if !t.cwd.is_empty() && !out.contains(&t.cwd) {
+            let scratch = t.cwd.contains("/Documents/Codex/");
+            if !t.cwd.is_empty() && !scratch && !out.contains(&t.cwd) {
                 out.push(t.cwd.clone());
                 if out.len() == max {
                     break;
@@ -415,6 +419,7 @@ mod tests {
             t("2", "/b"),
             t("3", "/a"),
             t("4", ""),
+            t("5", "/Users/p/Documents/Codex/2026-12-16/ich-m"),
         ]));
         assert_eq!(s.projects(5), vec!["/a".to_string(), "/b".to_string()]);
         assert_eq!(s.projects(1), vec!["/a".to_string()]);
