@@ -109,7 +109,7 @@ pub fn boxed_row(
 }
 
 /// Paint a box's background with animated hover and press states.
-fn paint_box(
+pub fn paint_box(
     ui: &Ui,
     rect: Rect,
     id: Id,
@@ -209,19 +209,17 @@ pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> Response {
     }
 }
 
-/// A small ring that fills up clockwise, for usage. Turns red near the end.
-pub fn meter(ui: &mut Ui, fraction: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+/// A small ring that fills up clockwise, for usage. Pink, red near the end.
+pub fn paint_meter(painter: &egui::Painter, rect: Rect, fraction: f32) {
     let fraction = fraction.clamp(0.0, 1.0);
     let c = rect.center();
-    let r = 4.5;
-    ui.painter()
-        .circle_stroke(c, r, Stroke::new(2.0, theme::CHIP_HOVER));
+    let r = rect.width().min(rect.height()) / 2.0 - 1.5;
+    painter.circle_stroke(c, r, Stroke::new(2.0, theme::CHIP_HOVER));
     if fraction > 0.0 {
         let color = if fraction >= 0.9 {
             theme::DANGER
         } else {
-            theme::WEAK
+            theme::ACCENT
         };
         let steps = (fraction * 40.0).ceil().max(2.0) as usize;
         let start = -std::f32::consts::FRAC_PI_2;
@@ -231,8 +229,7 @@ pub fn meter(ui: &mut Ui, fraction: f32) {
                 c + egui::vec2(a.cos(), a.sin()) * r
             })
             .collect();
-        ui.painter()
-            .add(egui::Shape::line(points, Stroke::new(2.0, color)));
+        painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
     }
 }
 

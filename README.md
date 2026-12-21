@@ -28,7 +28,7 @@ Corrode is a thin client. It starts `codex app-server` as a child process and ta
 - Commands Codex runs are shown with their output, file changes as diffs
 - Approve commands and file changes in the chat (⌘⏎ to allow)
 - Three access levels per chat: read-only, workspace, and full access behind a confirmation
-- Context fill and plan limits at a glance under the composer
+- Context fill and plan limits next to the model, with details on click
 - Stop a running turn at any time
 - Resume and delete recent conversations from the sidebar
 - An animated pixel ghost shows what the agent is currently doing

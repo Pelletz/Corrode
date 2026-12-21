@@ -1622,59 +1622,130 @@ fn composer(
                                 .color(theme::WEAK),
                         );
                     }
+                    ui.add_space(2.0);
+                    usage_chip(ui, session);
                 });
             });
         });
-    usage_line(ui, session);
 }
 
-/// Under the composer, small and quiet: how full this chat's context is and
-/// how much of the plan's limits is used. Only what the server has told us.
-fn usage_line(ui: &mut egui::Ui, session: &Session) {
+/// Next to the model: a small ring with the highest usage. A click opens
+/// a card with a bar for the context and each limit.
+fn usage_chip(ui: &mut egui::Ui, session: &Session) {
     let context = session.conversation().and_then(|c| c.context_percent());
-    let limits = session.rate_limits.as_ref();
-    let windows: Vec<_> = limits
-        .into_iter()
+    let windows: Vec<_> = session
+        .rate_limits
+        .iter()
         .flat_map(|l| [l.primary, l.secondary])
         .flatten()
         .collect();
-    if context.is_none() && windows.is_empty() {
-        return;
-    }
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        if let Some(p) = context {
-            widgets::meter(ui, p as f32 / 100.0);
-            ui.label(
-                RichText::new(format!("Context {p}%"))
-                    .small()
-                    .color(theme::WEAK),
-            )
-            .on_hover_text(
-                "How full this chat's context window is. Codex compacts it when it gets full.",
-            );
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(10.0);
-            // Right to left: the long window first, so the short one reads first.
-            for w in windows.iter().rev() {
-                let name = window_name(w.window_duration_mins);
-                let hover = match w.resets_at {
-                    Some(at) => format!("{name} limit · resets {}", resets_in(at)),
-                    None => format!("{name} limit"),
+    let highest = windows
+        .iter()
+        .map(|w| w.used_percent.clamp(0, 100) as u8)
+        .chain(context)
+        .max();
+    let Some(highest) = highest else {
+        return; // nothing known yet
+    };
+
+    let (rect, chip) = ui.allocate_exact_size(egui::vec2(56.0, 26.0), egui::Sense::click());
+    widgets::paint_box(ui, rect, chip.id, BoxStyle::CHIP, false, true, &chip);
+    let ring = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::vec2(12.0, 12.0),
+    );
+    widgets::paint_meter(ui.painter(), ring, highest as f32 / 100.0);
+    ui.painter().text(
+        egui::pos2(rect.left() + 27.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("{highest}%"),
+        egui::TextStyle::Small.resolve(ui.style()),
+        theme::WEAK,
+    );
+    let chip = chip
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Usage");
+
+    egui::Popup::menu(&chip)
+        .frame(widgets::menu_frame().inner_margin(egui::Margin::same(14)))
+        .show(|ui| {
+            ui.set_width(280.0);
+            let mut first = true;
+            let mut gap = |ui: &mut egui::Ui| {
+                if !std::mem::take(&mut first) {
+                    ui.add_space(14.0);
+                }
+            };
+            if let Some(p) = context {
+                gap(ui);
+                usage_row(ui, "Context", p as f32 / 100.0, None, "This chat");
+            }
+            for w in &windows {
+                gap(ui);
+                let name = match w.window_duration_mins {
+                    Some(m) if m < 1440 => format!("{} limit", window_name(Some(m))),
+                    other => window_name(other),
                 };
-                ui.label(
-                    RichText::new(format!("{name} {}%", w.used_percent))
-                        .small()
-                        .color(theme::WEAK),
-                )
-                .on_hover_text(hover);
-                widgets::meter(ui, w.used_percent as f32 / 100.0);
-                ui.add_space(8.0);
+                // Where in the window we are now: the marker on the bar.
+                let now_mark = match (w.resets_at, w.window_duration_mins) {
+                    (Some(at), Some(mins)) if mins > 0 => {
+                        let left = (at - unix_now()) as f32 / (mins as f32 * 60.0);
+                        Some((1.0 - left).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                };
+                let sub = match w.resets_at {
+                    Some(at) => format!("Resets {}", resets_in(at)),
+                    None => String::new(),
+                };
+                usage_row(ui, &name, w.used_percent as f32 / 100.0, now_mark, &sub);
             }
         });
+}
+
+/// One row in the usage card: name and percent, a bar, a quiet line below.
+/// `now` marks how far through its time window we are.
+fn usage_row(ui: &mut egui::Ui, name: &str, used: f32, now: Option<f32>, sub: &str) {
+    let used = used.clamp(0.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).color(theme::TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(format!("{:.0}%", used * 100.0)).color(theme::WEAK));
+        });
     });
+    ui.add_space(2.0);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+    let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+    ui.painter().rect_filled(bar, 3.0, theme::CHIP);
+    let color = if used >= 0.9 {
+        theme::DANGER
+    } else {
+        theme::ACCENT
+    };
+    if used > 0.0 {
+        let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * used, bar.height()));
+        ui.painter().rect_filled(fill, 3.0, color);
+    }
+    if let Some(t) = now {
+        let x = bar.left() + bar.width() * t;
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(2.0, 12.0)),
+            1.0,
+            theme::TEXT,
+        );
+    }
+    if !sub.is_empty() {
+        ui.add_space(2.0);
+        ui.label(RichText::new(sub).small().color(theme::WEAK));
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// "5h", "Weekly", ... for a limit window of this many minutes.
@@ -1691,11 +1762,7 @@ fn window_name(mins: Option<i64>) -> String {
 
 /// "in 2h 10m" for a Unix time in seconds.
 fn resets_in(at: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(at);
-    let secs = (at - now).max(0);
+    let secs = (at - unix_now()).max(0);
     let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
     match (d, h) {
         (0, 0) => format!("in {}m", m.max(1)),
