@@ -3,10 +3,12 @@
 
 use eframe::egui::{self, Color32, FontFamily, FontId, TextStyle};
 
-/// Corrode's accent: rust orange.
-pub const ACCENT: Color32 = Color32::from_rgb(214, 110, 58);
-/// The user's message bubbles: a darker rust.
-pub const BUBBLE: Color32 = Color32::from_rgb(112, 52, 24);
+/// Corrode's accent: the ghost's pastel pink. Used sparingly.
+pub const ACCENT: Color32 = Color32::from_rgb(244, 184, 200);
+/// Symbols on the accent color.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(40, 28, 32);
+/// The user's message bubbles: a quiet gray.
+pub const BUBBLE: Color32 = Color32::from_rgb(52, 52, 56);
 pub const BG: Color32 = Color32::from_rgb(26, 26, 26);
 pub const SIDEBAR: Color32 = Color32::from_rgb(33, 33, 33);
 pub const CARD: Color32 = Color32::from_rgb(42, 42, 42);
@@ -19,6 +21,8 @@ pub const CHIP_HOVER: Color32 = Color32::from_rgb(62, 62, 62);
 pub const CODE_BG: Color32 = Color32::from_rgb(46, 46, 46);
 pub const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
 pub const WEAK: Color32 = Color32::from_rgb(140, 140, 140);
+/// Destructive actions such as deleting: a soft red, not a loud one.
+pub const DANGER: Color32 = Color32::from_rgb(235, 112, 104);
 pub const GREEN: Color32 = Color32::from_rgb(90, 180, 110);
 pub const LINK: Color32 = Color32::from_rgb(110, 160, 240);
 pub const DIVIDER: Color32 = Color32::from_rgb(46, 46, 46);
@@ -61,8 +65,8 @@ pub fn apply(ctx: &egui::Context) {
         v.window_fill = CARD;
         v.extreme_bg_color = CARD;
         v.faint_bg_color = SIDEBAR;
-        v.hyperlink_color = ACCENT;
-        v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+        v.hyperlink_color = LINK;
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.30);
         v.selection.stroke.color = ACCENT;
         v.widgets.noninteractive.fg_stroke.color = TEXT;
         // ComboBox and other built-in widgets look like our chips.

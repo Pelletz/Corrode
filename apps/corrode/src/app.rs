@@ -16,6 +16,7 @@ use corrode_session::{
 use eframe::egui::{self, Align, Id, Key, KeyboardShortcut, Layout, Modifiers, RichText};
 
 use crate::backend::{Backend, Command};
+use crate::icons::{self, Icon};
 use crate::widgets::{self, BoxStyle};
 use crate::{ghost_ui, markdown, theme};
 
@@ -67,7 +68,7 @@ enum Action {
     Send,
     Stop,
     Copy(String),
-    /// Right-click → "Delete chat…": ask first.
+    /// Right-click → "Delete chat": ask first.
     AskDelete(Thread),
 }
 
@@ -250,6 +251,37 @@ impl CorrodeApp {
 }
 
 impl eframe::App for CorrodeApp {
+    /// macOS keeps sending scroll events after a flick ("momentum"). egui
+    /// would smooth the big ones out over several frames, so the view trails
+    /// behind the fingers. Marking each trackpad event as a fresh touch makes
+    /// egui apply it right away: the view moves exactly as the OS says.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let events = std::mem::take(&mut raw_input.events);
+        for event in events {
+            if let egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                source,
+                modifiers,
+                ..
+            } = &event
+                && matches!(
+                    source,
+                    egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum
+                )
+            {
+                raw_input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::Vec2::ZERO,
+                    phase: egui::TouchPhase::Start,
+                    source: *source,
+                    modifiers: *modifiers,
+                });
+            }
+            raw_input.events.push(event);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // `try_iter` never blocks: it returns what's there and stops.
         for event in self.events.try_iter() {
@@ -450,7 +482,7 @@ fn sidebar(
 
     let connected = matches!(session.connection, Connection::Connected(_));
     let new_chat = widgets::boxed_row(ui, 34.0, BoxStyle::CARD, false, connected, |ui| {
-        ui.label(RichText::new("✏").color(theme::WEAK));
+        icons::icon(ui, Icon::Plus, theme::ACCENT);
         ui.label(RichText::new("New chat").color(theme::TEXT));
     });
     if new_chat.clicked() {
@@ -466,7 +498,7 @@ fn sidebar(
         let selected = matches!(session.thread, ThreadState::Draft { .. })
             && session.cwd() == Some(project.as_str());
         let row = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
-            ui.label(RichText::new("📁").color(theme::WEAK));
+            icons::icon(ui, Icon::Folder, theme::WEAK);
             ui.add(egui::Label::new(RichText::new(&name).color(theme::TEXT)).truncate());
             if twin {
                 ui.add(
@@ -480,8 +512,8 @@ fn sidebar(
         }
     }
     let add = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, false, connected, |ui| {
-        ui.label(RichText::new("＋").color(theme::WEAK));
-        ui.label(RichText::new("Add folder…").color(theme::WEAK));
+        icons::icon(ui, Icon::Plus, theme::WEAK);
+        ui.label(RichText::new("Add folder").color(theme::WEAK));
     });
     if add.clicked() {
         actions.push(Action::ChooseFolder);
@@ -510,25 +542,23 @@ fn sidebar(
                     let selected = session.thread_id() == Some(thread.id.as_str());
                     let row =
                         widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
-                            if selected {
-                                ui.label(RichText::new("▍").color(theme::ACCENT));
-                            }
                             ui.add(
                                 egui::Label::new(RichText::new(thread.title()).color(theme::TEXT))
                                     .truncate(),
                             );
                         });
+                    if selected {
+                        icons::selected_bar(ui.painter(), row.rect, theme::ACCENT);
+                    }
                     let row = row.on_hover_text(short_path(&thread.cwd));
                     if row.clicked() && !selected {
                         actions.push(Action::Resume(thread.clone()));
                     }
                     // Right-click: a small menu for this chat.
-                    row.context_menu(|ui| {
-                        let delete = egui::Button::new(
-                            RichText::new("🗑  Delete chat…").color(ui.visuals().error_fg_color),
-                        )
-                        .frame(false);
-                        if ui.add(delete).clicked() {
+                    widgets::menu(&row).show(|ui| {
+                        if widgets::menu_item(ui, Icon::Trash, "Delete chat", theme::DANGER)
+                            .clicked()
+                        {
                             actions.push(Action::AskDelete(thread.clone()));
                             ui.close();
                         }
@@ -569,8 +599,11 @@ fn status(ui: &mut egui::Ui, session: &Session) {
                 "Restart Corrode to reconnect.".into(),
             ),
         };
-        let r = ui.label(RichText::new("●").small().color(color))
-            | ui.label(RichText::new(text).small().color(theme::WEAK));
+        let dot = ui
+            .allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover())
+            .1;
+        icons::paint(ui.painter(), dot.rect, Icon::Dot, color);
+        let r = dot | ui.label(RichText::new(text).small().color(theme::WEAK));
         if !hover.is_empty() {
             r.on_hover_text(hover);
         }
@@ -659,17 +692,40 @@ fn conversation(
     actions: &mut Vec<Action>,
 ) -> Option<egui::Rect> {
     // Each chat has its own scroll position, so switching never slides
-    // from where the previous chat was.
+    // from where the previous chat was. We follow new output ourselves
+    // (instead of `stick_to_bottom`), so it never fights the user.
+    // A pass egui repeats (see `request_discard` below) is not a new opening.
+    let just_opened = just_opened && ui.ctx().current_pass_index() == 0;
+    let fid = Id::unique(("follow", &c.thread_id));
+    let mut follow: Follow = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
+    if just_opened {
+        follow.on = true;
+    }
+    let area_rect = ui.available_rect_before_wrap();
+    let scrolling_up = ui.input(|i| {
+        let over = i.pointer.hover_pos().is_some_and(|p| area_rect.contains(p));
+        over && i.smooth_scroll_delta.y > 0.5
+    });
+    if scrolling_up {
+        follow.on = false;
+    }
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("chat", &c.thread_id))
-        .auto_shrink(false)
-        // Follow new text as it streams in, unless the user scrolled up.
-        .stick_to_bottom(true);
-    if just_opened {
-        // Open at the latest message, without scrolling there visibly.
-        area = area.vertical_scroll_offset(1.0e9);
+        .auto_shrink(false);
+    // Where we put the view this frame, if we move it.
+    let set = if just_opened {
+        // How tall the chat is, we only know after this pass (see below).
+        None
+    } else if follow.on {
+        // Right at the bottom, no animation: new lines simply appear.
+        Some(follow.max)
+    } else {
+        None
+    };
+    if let Some(offset) = set {
+        area = area.vertical_scroll_offset(offset);
     }
-    area.show(ui, |ui| {
+    let out = area.show(ui, |ui| {
         let mut spot = None;
         column(ui, |ui| {
             ui.add_space(28.0);
@@ -684,19 +740,74 @@ fn conversation(
             }
             let groups = turn_groups(&c.entries);
             let last = groups.len().saturating_sub(1);
+            // Turns far outside the view are not laid out again: they only
+            // take up the height they had last time. Long chats stay fast.
+            let view = ui.clip_rect().expand(600.0);
+            let width = ui.available_width().round() as i32;
             for (i, group) in groups.into_iter().enumerate() {
+                let hid = Id::unique(("turn-height", &c.thread_id, i, width));
+                let known: Option<f32> = ui.data(|d| d.get_temp(hid));
+                let top = ui.cursor().top();
+                if i != last
+                    && let Some(h) = known
+                    && (top > view.bottom() || top + h < view.top())
+                {
+                    ui.add_space(h);
+                    continue;
+                }
                 let running = i == last && c.is_busy();
                 let ghost = if i == last { ghost } else { None };
                 if let Some(rect) = turn_ui(ui, &c.thread_id, i, group, running, c, ghost, actions)
                 {
                     spot = Some(rect);
                 }
+                let h = ui.cursor().top() - top;
+                ui.data_mut(|d| d.insert_temp(hid, h));
             }
             ui.add_space(20.0);
         });
         spot
-    })
-    .inner
+    });
+
+    let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+    let offset = out.state.clamped_offset().y;
+    match set {
+        // The view moved away from where we put it: the user grabbed the
+        // scroll bar or scrolled. Stop following.
+        Some(o) if offset < o.min(max) - 1.0 => follow.on = false,
+        _ => {}
+    }
+    // Back at the very bottom: follow again.
+    if !follow.on && !scrolling_up && offset >= max - 2.0 {
+        follow.on = true;
+    }
+    follow.max = max;
+    if just_opened {
+        // Now we know where the bottom is. Throw this pass away and draw
+        // again right there, so the chat opens at the latest message with
+        // nothing blank or scrolling in between.
+        ui.ctx()
+            .request_discard("open the chat at the latest message");
+    } else if follow.on && max - offset >= 0.5 {
+        // New output came in this frame: show it in the next one.
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(fid, follow));
+    out.inner
+}
+
+/// Whether the chat follows new output, and how far down the bottom was
+/// last frame.
+#[derive(Clone, Copy)]
+struct Follow {
+    on: bool,
+    max: f32,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self { on: true, max: 0.0 }
+    }
 }
 
 /// The entries of one turn: the user's message and what followed it.
@@ -810,7 +921,12 @@ fn turn_ui(
         markdown::show(ui, text, false);
         let copy = ui
             .horizontal(|ui| {
-                widgets::chip(ui, RichText::new("⧉ Copy").small().color(theme::WEAK), true)
+                widgets::icon_chip(
+                    ui,
+                    Icon::Copy,
+                    RichText::new("Copy").small().color(theme::WEAK),
+                    true,
+                )
             })
             .inner
             .on_hover_text("Copy the answer");
@@ -831,31 +947,79 @@ fn turn_ui(
     if let Some(g) = ghost {
         let visible = running || g.active;
         let height = ghost_ui::stage_size(ghost_ui::CHAT_UNIT).y;
-        widgets::reveal(
-            ui,
-            Id::unique(("ghost", thread_id)),
-            visible,
-            height,
-            |ui| {
-                spot = Some(ghost_ui::stage_ex(
-                    ui,
-                    g.scene,
-                    g.t,
-                    ghost_ui::CHAT_UNIT,
-                    0,
-                    g.hidden,
-                ));
-                ui.add_space(6.0);
-                let text = c
-                    .status_line
-                    .clone()
-                    .unwrap_or_else(|| ghost_label(g.scene, c, group.rest));
-                ui.label(RichText::new(text).color(theme::WEAK));
-            },
-        );
+        let t = widgets::ease(ui, Id::unique(("ghost", thread_id)), visible, 0.25);
+        if t > 0.0 {
+            let width = ui.available_width();
+            let (row, _) =
+                ui.allocate_exact_size(egui::vec2(width, height * t), egui::Sense::hover());
+            let view = ui.clip_rect();
+            // Sticky: when its row is below the visible part of the chat,
+            // the ghost waits at the bottom edge, just above the composer.
+            // Scrolled all the way down, it sits under the output again.
+            let lift = if visible {
+                (row.top() + height - (view.bottom() - 6.0)).max(0.0)
+            } else {
+                0.0
+            };
+            let place = egui::Rect::from_min_size(
+                row.min - egui::vec2(0.0, lift),
+                egui::vec2(width, height),
+            );
+            if lift > 0.0 {
+                // The backdrop fades in as the ghost lifts, so it never flickers.
+                backdrop(
+                    ui.painter(),
+                    view,
+                    place.top() - 10.0,
+                    (lift / 24.0).min(1.0),
+                );
+            }
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(place)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            child.set_clip_rect(if lift > 0.0 {
+                view
+            } else {
+                row.intersect(view)
+            });
+            child.multiply_opacity(t);
+            spot = Some(ghost_ui::stage_ex(
+                &mut child,
+                g.scene,
+                g.t,
+                ghost_ui::CHAT_UNIT,
+                0,
+                g.hidden,
+            ));
+            child.add_space(6.0);
+            let text = c
+                .status_line
+                .clone()
+                .unwrap_or_else(|| ghost_label(g.scene, c, group.rest));
+            child.label(RichText::new(text).color(theme::WEAK));
+        }
     }
     ui.add_space(26.0);
     spot
+}
+
+/// Covers the chat under the pinned ghost: fades in from `top`, solid below.
+fn backdrop(painter: &egui::Painter, view: egui::Rect, top: f32, strength: f32) {
+    let fade = 18.0;
+    let bg = theme::BG.gamma_multiply(strength);
+    let solid = egui::Rect::from_min_max(egui::pos2(view.left(), top + fade), view.right_bottom());
+    painter.rect_filled(solid, 0.0, bg);
+    let mut mesh = egui::Mesh::default();
+    let (l, r) = (view.left(), view.right());
+    mesh.colored_vertex(egui::pos2(l, top), egui::Color32::TRANSPARENT);
+    mesh.colored_vertex(egui::pos2(r, top), egui::Color32::TRANSPARENT);
+    mesh.colored_vertex(egui::pos2(r, top + fade), bg);
+    mesh.colored_vertex(egui::pos2(l, top + fade), bg);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
 }
 
 /// What the ghost's row says next to it.
@@ -892,9 +1056,9 @@ fn ghost_label(scene: Scene, c: &Conversation, turn: &[Entry]) -> String {
 /// A notice in a soft box: ⚠ for errors, ⓘ otherwise.
 fn notice(ui: &mut egui::Ui, text: &str, is_error: bool) {
     let (icon, color) = if is_error {
-        ("⚠", ui.visuals().error_fg_color)
+        (Icon::Warning, ui.visuals().error_fg_color)
     } else {
-        ("ⓘ", theme::WEAK)
+        (Icon::Info, theme::WEAK)
     };
     egui::Frame::new()
         .fill(theme::CARD)
@@ -903,7 +1067,7 @@ fn notice(ui: &mut egui::Ui, text: &str, is_error: bool) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(icon).color(color));
+                icons::icon(ui, icon, color);
                 ui.label(RichText::new(text).color(color));
             });
         });
@@ -932,7 +1096,8 @@ fn work_ui(ui: &mut egui::Ui, entry: &Entry) {
                 (CommandStatus::Declined, _) => {
                     ("declined".to_string(), ui.visuals().warn_fg_color)
                 }
-                (_, Some(0)) => ("✓".to_string(), theme::GREEN),
+                // Success gets a drawn check mark instead of text.
+                (_, Some(0)) => (String::new(), theme::GREEN),
                 (_, Some(code)) => (format!("exit {code}"), ui.visuals().warn_fg_color),
                 (CommandStatus::Failed, None) => ("failed".to_string(), ui.visuals().warn_fg_color),
                 _ => (String::new(), theme::WEAK),
@@ -941,7 +1106,11 @@ fn work_ui(ui: &mut egui::Ui, entry: &Entry) {
             let row = widgets::boxed_row(ui, 34.0, BoxStyle::CARD, open, true, |ui| {
                 widgets::chevron(ui, openness, theme::WEAK);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&mark).small().color(color));
+                    if *exit_code == Some(0) && *status != CommandStatus::InProgress {
+                        icons::icon(ui, Icon::Check, theme::GREEN);
+                    } else {
+                        ui.label(RichText::new(&mark).small().color(color));
+                    }
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("$ {shown}"))
@@ -1007,21 +1176,27 @@ fn composer(
             ui.horizontal(|ui| {
                 // Folder chip: in a new chat it picks the folder.
                 let label = match session.cwd() {
-                    Some(cwd) => format!("📁 {}", folder_name(cwd)),
-                    None => "📁 Choose folder".to_string(),
+                    Some(cwd) => folder_name(cwd),
+                    None => "Choose folder".to_string(),
                 };
-                let chip = widgets::chip(ui, RichText::new(label).small(), draft && connected)
-                    .on_hover_text(
-                        session
-                            .cwd()
-                            .map_or("Codex works inside this folder".into(), short_path),
-                    );
+                let chip = widgets::icon_chip(
+                    ui,
+                    Icon::Folder,
+                    RichText::new(label).small(),
+                    draft && connected,
+                )
+                .on_hover_text(
+                    session
+                        .cwd()
+                        .map_or("Codex works inside this folder".into(), short_path),
+                );
                 if chip.clicked() && draft {
                     actions.push(Action::ChooseFolder);
                 }
-                widgets::chip(
+                widgets::icon_chip(
                     ui,
-                    RichText::new("🔒 Read-only").small().color(theme::WEAK),
+                    Icon::Lock,
+                    RichText::new("Read-only").small().color(theme::WEAK),
                     false,
                 )
                 .on_hover_text(
@@ -1031,13 +1206,13 @@ fn composer(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_send = connected && !busy && !text.trim().is_empty();
                     if busy {
-                        if widgets::round_button(ui, "■", true)
+                        if widgets::round_button(ui, Icon::Stop, true)
                             .on_hover_text("Stop (Esc)")
                             .clicked()
                         {
                             actions.push(Action::Stop);
                         }
-                    } else if (widgets::round_button(ui, "↑", can_send)
+                    } else if (widgets::round_button(ui, Icon::ArrowUp, can_send)
                         .on_hover_text("Send (Enter) · new line with Shift+Enter")
                         .clicked()
                         || enter)
@@ -1202,5 +1377,165 @@ mod tests {
         assert_eq!(groups[0].user, Some("a"));
         assert_eq!(groups[0].rest.len(), 2);
         assert_eq!(groups[1].rest.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod open_test {
+    use super::*;
+
+    /// All text drawn in one frame.
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> String {
+        let mut out = String::new();
+        for s in shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_long_chat_opens_at_the_latest_message() {
+        let mut c = Conversation::new("t".into(), "/tmp/p".into(), "m".into());
+        for i in 0..40 {
+            c.entries.push(Entry::User(format!("Question {i}")));
+            c.entries.push(Entry::Agent {
+                item_id: format!("a{i}"),
+                text: "A long answer line.\n\n".repeat(10),
+            });
+            c.entries.push(Entry::TurnDone {
+                duration_ms: Some(1000),
+            });
+        }
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let frame = |open: bool| {
+            let mut out = ctx.run_ui(input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    conversation(ui, &c, open, None, &mut Vec::new());
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+        // The very first picture already shows the end of the chat.
+        let first = texts(&frame(true).shapes);
+        assert!(first.contains("Question 39"), "{first}");
+        assert!(!first.contains("Question 0\n"), "{first}");
+        // And it stays there.
+        for _ in 0..30 {
+            frame(false);
+        }
+        let later = texts(&frame(false).shapes);
+        assert!(later.contains("Question 39"), "{later}");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// `cargo test --release -p corrode frame_time -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn frame_time() {
+        let answer = "## Result\n\nSome **bold** text and `code` with a [link](https://x.y). "
+            .repeat(8)
+            + "\n\n| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n- one\n- two\n- three\n";
+        let mut c = Conversation::new("t".into(), "/tmp/p".into(), "m".into());
+        for i in 0..60 {
+            c.entries
+                .push(Entry::User(format!("Question {i}: what does this do?")));
+            c.entries.push(Entry::Command {
+                item_id: format!("c{i}"),
+                command: "ls -la".into(),
+                output: "a\nb\n".into(),
+                status: CommandStatus::Completed,
+                exit_code: Some(0),
+            });
+            c.entries.push(Entry::Agent {
+                item_id: format!("a{i}"),
+                text: answer.clone(),
+            });
+            c.entries.push(Entry::TurnDone {
+                duration_ms: Some(8000),
+            });
+        }
+        let ctx = egui::Context::default();
+        let input = |wheel: f32| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 760.0),
+            )),
+            events: if wheel != 0.0 {
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(500.0, 400.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, wheel),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                        source: egui::MouseWheelSource::Trackpad,
+                    },
+                ]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        let wheel = std::cell::Cell::new(0.0f32);
+        let run = |c: &Conversation, open: bool| {
+            let t = std::time::Instant::now();
+            let mut out = ctx.run_ui(input(wheel.get()), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut a = Vec::new();
+                    conversation(ui, c, open, None, &mut a);
+                });
+            });
+            out.textures_delta.clear();
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            t.elapsed().as_secs_f64() * 1000.0
+        };
+        for _ in 0..5 {
+            run(&c, true);
+        }
+        let n = 50;
+        let steady: f64 = (0..n).map(|_| run(&c, false)).sum::<f64>() / n as f64;
+        // Streaming: the last answer grows every frame.
+        let mut stream = 0.0;
+        for k in 0..n {
+            if let Some(Entry::Agent { text, .. }) = c
+                .entries
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Entry::Agent { .. }))
+            {
+                text.push_str(&format!(" word{k}"));
+            }
+            stream += run(&c, false);
+        }
+        println!(
+            "steady {steady:.2} ms/frame, streaming {:.2} ms/frame",
+            stream / n as f64
+        );
+        wheel.set(40.0);
+        let times: Vec<f64> = (0..300).map(|_| run(&c, false)).collect();
+        let avg = times.iter().sum::<f64>() / times.len() as f64;
+        let max = times.iter().cloned().fold(0.0, f64::max);
+        let f: Follow = ctx
+            .data(|d| d.get_temp(Id::unique(("follow", "t"))))
+            .unwrap_or_default();
+        println!(
+            "scrolling up: avg {avg:.2} ms, max {max:.2} ms, bottom {}, following {}",
+            f.max, f.on
+        );
     }
 }

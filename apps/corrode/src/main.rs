@@ -10,6 +10,7 @@ mod app;
 mod backend;
 mod fonts;
 mod ghost_ui;
+mod icons;
 mod markdown;
 mod theme;
 mod widgets;
@@ -24,6 +25,12 @@ fn main() -> eframe::Result {
             .with_min_inner_size([640.0, 420.0])
             // The ghost is the app icon, in the Dock too.
             .with_icon(std::sync::Arc::new(ghost_ui::icon())),
+        // Show each frame as soon as it's ready instead of queueing two:
+        // scrolling follows the fingers one frame sooner.
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(

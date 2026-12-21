@@ -10,6 +10,7 @@ use eframe::egui::{
     collapsing_header::CollapsingState, emath::easing,
 };
 
+use crate::icons::{self, Icon};
 use crate::theme;
 
 /// How fast hover effects fade, in seconds. Short = snappy.
@@ -136,6 +137,15 @@ fn paint_box(
 
 /// A chip: a small box that fits its text.
 pub fn chip(ui: &mut Ui, text: RichText, enabled: bool) -> Response {
+    chip_with(ui, None, text, enabled)
+}
+
+/// A chip with a small icon before its text.
+pub fn icon_chip(ui: &mut Ui, icon: Icon, text: RichText, enabled: bool) -> Response {
+    chip_with(ui, Some(icon), text, enabled)
+}
+
+fn chip_with(ui: &mut Ui, icon: Option<Icon>, text: RichText, enabled: bool) -> Response {
     let galley = egui::WidgetText::from(text).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
@@ -143,7 +153,8 @@ pub fn chip(ui: &mut Ui, text: RichText, enabled: bool) -> Response {
         egui::TextStyle::Body,
     );
     let padding = egui::vec2(10.0, 5.0);
-    let size = galley.size() + padding * 2.0;
+    let icon_w = if icon.is_some() { 12.0 + 6.0 } else { 0.0 };
+    let size = galley.size() + padding * 2.0 + egui::vec2(icon_w, 0.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     paint_box(
         ui,
@@ -155,7 +166,15 @@ pub fn chip(ui: &mut Ui, text: RichText, enabled: bool) -> Response {
         &response,
     );
     let color = if enabled { theme::TEXT } else { theme::WEAK };
-    ui.painter().galley(rect.min + padding, galley, color);
+    if let Some(icon) = icon {
+        let r = Rect::from_center_size(
+            egui::pos2(rect.left() + padding.x + 6.0, rect.center().y),
+            egui::vec2(12.0, 12.0),
+        );
+        icons::paint(ui.painter(), r, icon, theme::WEAK);
+    }
+    ui.painter()
+        .galley(rect.min + padding + egui::vec2(icon_w, 0.0), galley, color);
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -163,8 +182,8 @@ pub fn chip(ui: &mut Ui, text: RichText, enabled: bool) -> Response {
     }
 }
 
-/// A round button with one symbol, in the accent color when enabled.
-pub fn round_button(ui: &mut Ui, symbol: &str, enabled: bool) -> Response {
+/// A round button with one icon, in the accent color when enabled.
+pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> Response {
     let size = 30.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     let ctx = ui.ctx();
@@ -176,18 +195,62 @@ pub fn round_button(ui: &mut Ui, symbol: &str, enabled: bool) -> Response {
     let base = if enabled { theme::ACCENT } else { theme::CHIP };
     let fill = mix(base, Color32::WHITE, h * 0.15);
     ui.painter().circle_filled(rect.center(), size / 2.0, fill);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        symbol,
-        egui::FontId::proportional(15.0),
-        if enabled { Color32::WHITE } else { theme::WEAK },
-    );
+    let symbol = Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0));
+    let color = if enabled {
+        theme::ON_ACCENT
+    } else {
+        theme::WEAK
+    };
+    icons::paint(ui.painter(), symbol, icon, color);
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
     }
+}
+
+/// A right-click menu for `response`: a rounded card with a thin border and
+/// a soft shadow, like the macOS context menus.
+pub fn menu(response: &Response) -> egui::Popup<'_> {
+    egui::Popup::context_menu(response).frame(
+        egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(5))
+            .shadow(egui::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(90),
+            }),
+    )
+}
+
+/// A row in a right-click menu: icon and text in regular weight,
+/// with a soft highlight on hover.
+pub fn menu_item(ui: &mut Ui, icon: Icon, text: &str, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 32.0), Sense::click());
+    let h =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), HOVER_TIME);
+    if h > 0.0 {
+        ui.painter()
+            .rect_filled(rect, 6.0, color.gamma_multiply(0.14 * h));
+    }
+    let r = Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::vec2(14.0, 14.0),
+    );
+    icons::paint(ui.painter(), r, icon, color);
+    ui.painter().text(
+        egui::pos2(rect.left() + 36.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// The state of a fold-out. egui's `CollapsingState` remembers whether it's
@@ -240,24 +303,4 @@ pub fn chevron(ui: &mut Ui, openness: f32, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     ui.painter().line_segment([points[0], points[1]], stroke);
     ui.painter().line_segment([points[1], points[2]], stroke);
-}
-
-/// Show `add` while `visible`; when that changes, the height grows or shrinks
-/// smoothly (clipped) and the content fades. Nothing jumps.
-pub fn reveal(ui: &mut Ui, id: Id, visible: bool, height: f32, add: impl FnOnce(&mut Ui)) {
-    let t = ease(ui, id, visible, 0.25);
-    if t <= 0.0 {
-        return;
-    }
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height * t), Sense::hover());
-    let full = Rect::from_min_size(rect.min, egui::vec2(width, height));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(full)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    child.multiply_opacity(t);
-    add(&mut child);
 }

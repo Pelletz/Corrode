@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use crate::icons::Icon;
 use crate::{fonts, theme, widgets};
 
 /// Body text size and line height. 1.6 × the size reads comfortably.
@@ -459,8 +460,13 @@ pub fn code_block(ui: &mut egui::Ui, lang: &str, code: &str) {
                 let label = if lang.is_empty() { "code" } else { lang };
                 ui.label(RichText::new(label).small().color(theme::WEAK));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::chip(ui, RichText::new("⧉ Copy").small().color(theme::WEAK), true)
-                        .clicked()
+                    if widgets::icon_chip(
+                        ui,
+                        Icon::Copy,
+                        RichText::new("Copy").small().color(theme::WEAK),
+                        true,
+                    )
+                    .clicked()
                     {
                         ui.ctx().copy_text(code.to_string());
                     }
