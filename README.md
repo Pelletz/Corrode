@@ -1,4 +1,6 @@
-<h1 align="center">🦀 Corrode</h1>
+<p align="center"><img src="assets/ghost.gif" width="192" alt="Corrode's pixel ghost, floating and blinking"></p>
+
+<h1 align="center">Corrode</h1>
 
 <p align="center">
   <b>A small, native desktop client for Codex, written in Rust.</b><br>
@@ -34,6 +36,8 @@
 
 ## 🎯 Why Corrode
 
+<img align="right" src="assets/ghost.gif" width="192" alt="Corrode's pixel ghost, floating and blinking">
+
 OpenAI publishes the **Codex app-server**, an open-source JSON-RPC interface made for putting your own interface on top of Codex. Corrode is such an interface: a small native window that talks to a real, documented protocol instead of a reverse-engineered one.
 
 Corrode is not meant to replace the official Codex app. If you want every feature, use that. Corrode aims to be **small, fast to start and easy to read**.
@@ -49,6 +53,7 @@ Corrode is not meant to replace the official Codex app. If you want every featur
 | ✅ | **Approvals you can read** | When Codex wants to run a command or change a file, you see exactly what and why, and decide with one key. |
 | 📖 | **Code you can read** | The codebase is meant to be understood. Small crates, clear names, comments where the protocol is tricky. |
 | ⌨️ | **Keyboard first** | Send, stop, approve and switch threads without the mouse. |
+| 👻 | **A face for the agent** | A small pixel ghost shows what Codex is doing right now. Always the same ghost, at the same pixel resolution. |
 
 ---
 
@@ -68,6 +73,8 @@ Corrode is not meant to replace the official Codex app. If you want every featur
                                                            plan or API key)
 ```
 
+<img align="right" src="assets/ghost-at-work.gif" width="192" alt="The ghost thinks, gets an idea, takes out a laptop, types, runs a command, packs the laptop away and hops with joy">
+
 1. Corrode starts `codex app-server` as a child process. By default it speaks newline-delimited JSON over stdin and stdout.
 2. It introduces itself with `initialize` (including its `clientInfo`) and then sends `initialized`.
 3. A conversation is a **thread**. Each message you send starts a **turn** (`thread/start`, `turn/start`).
@@ -79,6 +86,8 @@ Sign-in, models and limits come from the same interface (`account/read`, `accoun
 ---
 
 ## 🛤️ Milestones
+
+<img align="right" src="assets/ghost-done.gif" width="192" alt="The ghost hops with joy">
 
 ✅ done • 🚧 in progress • ⏳ next • 💭 idea
 
@@ -113,7 +122,7 @@ Sign-in, models and limits come from the same interface (`account/read`, `accoun
 
 | Task | |
 |---|---|
-| Thread list: resume, rename, archive | ⏳ |
+| Thread list: resume, delete, rename, archive | 🚧 |
 | Sign in from inside Corrode | ⏳ |
 | Several threads open as tabs | ⏳ |
 | First release builds for Windows, Linux and macOS | ⏳ |
@@ -131,6 +140,8 @@ Building a separate agent, calling OpenAI's API directly, or storing credentials
 ---
 
 ## 🔧 Build it yourself
+
+<img align="right" src="assets/ghost-typing.gif" width="192" alt="The ghost typing on a laptop">
 
 No download yet, but you can follow along from source.
 
@@ -156,14 +167,15 @@ Corrode looks for `codex` on your `PATH`. To use another binary, set the `CORROD
 
 ## 🧩 Under the hood
 
-**Planned workspace:**
+**Workspace:**
 
-| Part | Job | Planned crates |
+| Part | Job | Crates it uses |
 |---|---|---|
-| `apps/corrode` | Window, screens, keyboard control | `eframe`, `egui` |
+| `apps/corrode` | Window, screens, keyboard control | `eframe`, `egui`, `rfd`, `pulldown-cmark` |
 | `crates/rpc` | Starting the app-server, JSON-RPC over stdio | `tokio`, `serde_json` |
 | `crates/protocol` | Message types, checked against `codex app-server generate-json-schema` | `serde` |
-| `crates/session` | Threads, turns, items and pending approvals as app state | `serde` |
+| `crates/session` | Threads, turns, items and pending approvals as app state | – |
+| `crates/ghost` | The pixel ghost: one 8 × 8 sprite, its scenes and the animator that links them | – |
 
 **Why hand-written types?** The app-server protocol is large and keeps growing. Corrode only models the fields it shows. Tests check the types against the official schema (`codex app-server generate-json-schema --out ./schemas`), so a renamed or removed field shows up when the schema is updated, not as a crash. Generated types would reject any new value a newer Codex adds.
 
@@ -172,6 +184,8 @@ Names and crates may still change.
 ---
 
 ## 🙋 Questions
+
+<img align="right" src="assets/ghost-thinking.gif" width="192" alt="The ghost thinking">
 
 <details>
 <summary><b>Is this allowed?</b></summary>
