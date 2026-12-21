@@ -1,0 +1,11 @@
+[package]
+name = "corrode-session"
+description = "App state: threads, turns, items and pending approvals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+corrode-protocol.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "corrode-protocol"
+description = "Message types of the Codex app-server protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

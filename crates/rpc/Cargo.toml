@@ -1,0 +1,11 @@
+[package]
+name = "corrode-rpc"
+description = "Starts the app-server and speaks JSON-RPC over stdio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+corrode-protocol.workspace = true

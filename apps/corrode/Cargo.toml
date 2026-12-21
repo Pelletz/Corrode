@@ -1,0 +1,13 @@
+[package]
+name = "corrode"
+description = "A small native desktop client for the Codex app-server (not affiliated with OpenAI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+corrode-protocol.workspace = true
+corrode-rpc.workspace = true
+corrode-session.workspace = true

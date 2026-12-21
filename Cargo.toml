@@ -1,0 +1,19 @@
+# Workspace-Wurzel: hier liegt kein eigenes Programm, nur die Liste der Crates
+# und gemeinsame Einstellungen, die alle Crates erben.
+[workspace]
+resolver = "3"
+members = ["apps/corrode", "crates/protocol", "crates/rpc", "crates/session"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Pelletz/Corrode"
+
+# Jede externe Abhängigkeit bekommt ihre Version genau einmal hier.
+# Die Crates schreiben dann nur `serde.workspace = true`.
+[workspace.dependencies]
+corrode-protocol = { path = "crates/protocol" }
+corrode-rpc = { path = "crates/rpc" }
+corrode-session = { path = "crates/session" }
