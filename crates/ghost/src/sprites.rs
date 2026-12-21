@@ -15,7 +15,8 @@ pub struct Px {
     pub color: Rgba,
 }
 
-pub const ORANGE: Rgba = [244, 107, 59, 255];
+/// The ghost's body: pastel pink.
+pub const BODY: Rgba = [244, 184, 200, 255];
 pub const WHITE: Rgba = [255, 255, 255, 255];
 pub const BLACK: Rgba = [20, 20, 20, 255];
 pub const SHADOW: Rgba = [0, 0, 0, 70];
@@ -23,7 +24,7 @@ pub const SHADOW: Rgba = [0, 0, 0, 70];
 /// What each letter in a sprite means.
 pub fn color(c: char) -> Option<Rgba> {
     Some(match c {
-        'o' => ORANGE,
+        'o' => BODY,
         'w' => WHITE,
         'k' => BLACK,
         'b' => [236, 236, 240, 255], // thought bubble

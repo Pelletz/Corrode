@@ -317,7 +317,7 @@ pub fn render(scene: Scene, t: f32) -> Vec<Px> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sprites::{EYES_AT, GHOST, ORANGE};
+    use crate::sprites::{BODY, EYES_AT, GHOST};
 
     const ALL: [Scene; 11] = [
         Scene::Idle,
@@ -359,7 +359,7 @@ mod tests {
                                     return true;
                                 }
                                 let (x, y) = (GHOST_X + dx + col, GHOST_Y + dy + row);
-                                px.iter().any(|p| p.x == x && p.y == y && p.color == ORANGE)
+                                px.iter().any(|p| p.x == x && p.y == y && p.color == BODY)
                             })
                         })
                     });
