@@ -1,32 +1,75 @@
 //! The background thread that talks to the app-server.
+//!
+//! Two channels connect it to the window:
+//! - [`Command`]s go from the window to here (start a thread, send, stop),
+//! - [`Event`]s go from here to the window.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
-    AccountRead, ClientInfo, GetAccountParams, Model, ModelList, ModelListParams,
+    AccountRead, ApprovalDecision, ApprovalPolicy, ApprovalResponse, ClientInfo, GetAccountParams,
+    Model, ModelList, ModelListParams, SandboxMode, ServerNotification, ServerRequest, ThreadStart,
+    ThreadStartParams, TurnInterrupt, TurnInterruptParams, TurnStart, TurnStartParams, UserInput,
 };
-use corrode_rpc::{AppServer, RpcError};
+use corrode_rpc::{AppServer, METHOD_NOT_FOUND, RpcError, ServerMessage};
 use corrode_session::Event;
 use eframe::egui;
+use tokio::sync::mpsc;
 
-/// Start the background thread. Returns right away.
-pub fn start(events: Sender<Event>, ctx: egui::Context) {
-    // `move` hands ownership of `events` and `ctx` to the new thread.
-    std::thread::spawn(move || {
-        // A single-threaded tokio runtime is plenty for one connection.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("could not start the tokio runtime");
+/// What the window asks the background thread to do.
+#[derive(Debug, Clone)]
+pub enum Command {
+    StartThread { cwd: String, model: Option<String> },
+    SendMessage { thread_id: String, text: String },
+    Interrupt { thread_id: String, turn_id: String },
+}
 
-        // Every event goes to the window, then we ask egui to redraw so the
-        // window shows it right away instead of on the next mouse move.
-        let send = |event: Event| {
-            let _ = events.send(event);
-            ctx.request_repaint();
-        };
-        runtime.block_on(run(send));
-    });
+/// The window's handle to the background thread.
+pub struct Backend {
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl Backend {
+    /// Start the background thread. Returns right away.
+    pub fn start(events: Sender<Event>, ctx: egui::Context) -> Self {
+        // A tokio channel: the window sends without waiting (`send` is not
+        // async), the background side `.await`s new commands.
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        // `move` hands ownership of everything the closure uses to the new thread.
+        std::thread::spawn(move || {
+            // A single-threaded tokio runtime is plenty for one connection.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("could not start the tokio runtime");
+            runtime.block_on(run(Ui { events, ctx }, commands_rx));
+        });
+        Backend {
+            commands: commands_tx,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        // Fails only if the background thread is gone; the window shows that already.
+        let _ = self.commands.send(command);
+    }
+}
+
+/// Sends events to the window and wakes it up. `Clone`, so every background
+/// task can have its own copy.
+#[derive(Clone)]
+struct Ui {
+    events: Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Ui {
+    fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+        // Redraw now, not on the next mouse move.
+        self.ctx.request_repaint();
+    }
 }
 
 /// Which program to start. `codex` from PATH unless `CORRODE_CODEX` says otherwise.
@@ -34,14 +77,12 @@ fn codex_program() -> String {
     std::env::var("CORRODE_CODEX").unwrap_or_else(|_| "codex".to_string())
 }
 
-// `impl Fn(Event)`: any closure that takes an `Event`. The compiler makes a
-// version of `run` for exactly our closure, no boxing needed.
-async fn run(send: impl Fn(Event)) {
+async fn run(ui: Ui, mut commands: mpsc::UnboundedReceiver<Command>) {
     let program = codex_program();
     let (server, mut messages) = match AppServer::spawn(&program) {
         Ok(started) => started,
         Err(e) => {
-            send(Event::ConnectFailed(format!(
+            ui.send(Event::ConnectFailed(format!(
                 "{e}. Is Codex installed? Set CORRODE_CODEX to its path if it's not on your PATH."
             )));
             return;
@@ -55,9 +96,9 @@ async fn run(send: impl Fn(Event)) {
         version: env!("CARGO_PKG_VERSION").into(),
     };
     match server.initialize(client_info).await {
-        Ok(info) => send(Event::Connected(info)),
+        Ok(info) => ui.send(Event::Connected(info)),
         Err(e) => {
-            send(Event::ConnectFailed(e.to_string()));
+            ui.send(Event::ConnectFailed(e.to_string()));
             return;
         }
     }
@@ -67,19 +108,132 @@ async fn run(send: impl Fn(Event)) {
         .request::<AccountRead>(&GetAccountParams::default())
         .await
     {
-        Ok(account) => send(Event::AccountLoaded(account)),
-        Err(e) => send(Event::AccountFailed(e.to_string())),
+        Ok(account) => ui.send(Event::AccountLoaded(account)),
+        Err(e) => ui.send(Event::AccountFailed(e.to_string())),
     }
 
     match all_models(&server).await {
-        Ok(models) => send(Event::ModelsLoaded(models)),
-        Err(e) => send(Event::ModelsFailed(e.to_string())),
+        Ok(models) => ui.send(Event::ModelsLoaded(models)),
+        Err(e) => ui.send(Event::ModelsFailed(e.to_string())),
     }
 
-    // Keep the connection (and with it the child process) alive until the
-    // app-server goes away. Milestone 1 doesn't react to notifications yet.
-    while messages.recv().await.is_some() {}
-    send(Event::Disconnected);
+    // `Arc` so each command can run as its own task while this loop keeps
+    // reading notifications. Otherwise a slow request would hold up the stream.
+    let server = Arc::new(server);
+    loop {
+        // `select!` waits on both channels and runs whichever is ready first.
+        tokio::select! {
+            Some(command) = commands.recv() => {
+                tokio::spawn(handle_command(Arc::clone(&server), ui.clone(), command));
+            }
+            message = messages.recv() => match message {
+                Some(message) => handle_server_message(&server, &ui, message),
+                None => break, // the app-server is gone
+            },
+        }
+    }
+    ui.send(Event::Disconnected);
+}
+
+async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
+    let client = server.client();
+    match command {
+        Command::StartThread { cwd, model } => {
+            let params = ThreadStartParams {
+                cwd: Some(cwd),
+                model,
+                // Until approvals exist in Corrode (milestone 3), Codex may
+                // only read the project. Anything more gets declined.
+                approval_policy: Some(ApprovalPolicy::OnRequest),
+                sandbox: Some(SandboxMode::ReadOnly),
+            };
+            match client.request::<ThreadStart>(&params).await {
+                Ok(r) => ui.send(Event::ThreadStarted {
+                    thread_id: r.thread.id,
+                    cwd: r.cwd,
+                    model: r.model,
+                }),
+                Err(e) => ui.send(Event::ThreadFailed(e.to_string())),
+            }
+        }
+        Command::SendMessage { thread_id, text } => {
+            let params = TurnStartParams {
+                thread_id: thread_id.clone(),
+                input: vec![UserInput::Text { text }],
+            };
+            match client.request::<TurnStart>(&params).await {
+                Ok(r) => ui.send(Event::TurnStarted {
+                    thread_id,
+                    turn_id: r.turn.id,
+                }),
+                Err(e) => ui.send(Event::TurnFailed {
+                    thread_id,
+                    error: e.to_string(),
+                }),
+            }
+        }
+        Command::Interrupt { thread_id, turn_id } => {
+            let params = TurnInterruptParams {
+                thread_id: thread_id.clone(),
+                turn_id,
+            };
+            if let Err(e) = client.request::<TurnInterrupt>(&params).await {
+                ui.send(Event::Notice {
+                    thread_id,
+                    text: format!("Could not stop: {e}"),
+                });
+            }
+        }
+    }
+}
+
+fn handle_server_message(server: &AppServer, ui: &Ui, message: ServerMessage) {
+    match message {
+        ServerMessage::Notification { method, params } => {
+            match ServerNotification::parse(&method, params) {
+                Ok(ServerNotification::Other(_)) => {} // not shown yet
+                Ok(n) => ui.send(Event::Server(n)),
+                Err(e) => eprintln!("corrode: could not read {method}: {e}"),
+            }
+        }
+        ServerMessage::Request { id, method, params } => {
+            let client = server.client();
+            let answer = match ServerRequest::parse(&method, params) {
+                // Approvals come in milestone 3. Until then: decline, and say so.
+                Ok(ServerRequest::CommandApproval(p)) => {
+                    let what = p.command.unwrap_or_else(|| "a command".into());
+                    ui.send(Event::Notice {
+                        thread_id: p.thread_id,
+                        text: format!(
+                            "Codex asked to run `{what}` with more rights. Corrode can't approve that yet, so it was declined."
+                        ),
+                    });
+                    client.respond(&id, &decline())
+                }
+                Ok(ServerRequest::FileChangeApproval(p)) => {
+                    ui.send(Event::Notice {
+                        thread_id: p.thread_id,
+                        text: "Codex asked to change files. Corrode can't approve that yet, so it was declined.".into(),
+                    });
+                    client.respond(&id, &decline())
+                }
+                Ok(ServerRequest::Other(_)) | Err(_) => client.respond_error(
+                    &id,
+                    METHOD_NOT_FOUND,
+                    &format!("Corrode doesn't support {method} yet"),
+                ),
+            };
+            if let Err(e) = answer {
+                eprintln!("corrode: could not answer {method}: {e}");
+            }
+        }
+    }
+}
+
+fn decline() -> ApprovalResponse {
+    ApprovalResponse {
+        decision: ApprovalDecision::Decline,
+    }
 }
 
 /// `model/list` is paginated: keep asking with `nextCursor` until it's `None`.

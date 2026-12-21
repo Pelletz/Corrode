@@ -12,4 +12,5 @@ corrode-protocol.workspace = true
 corrode-rpc.workspace = true
 corrode-session.workspace = true
 eframe.workspace = true
+rfd.workspace = true
 tokio = { workspace = true, features = ["rt"] }

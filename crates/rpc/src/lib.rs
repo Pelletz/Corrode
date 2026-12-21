@@ -9,7 +9,7 @@
 mod client;
 mod server;
 
-pub use client::{Client, ServerMessage};
+pub use client::{Client, METHOD_NOT_FOUND, ServerMessage};
 pub use server::AppServer;
 
 /// Everything that can go wrong when talking to the app-server.

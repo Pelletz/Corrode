@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use corrode_protocol::jsonrpc::{OutgoingNotification, OutgoingRequest};
+use corrode_protocol::jsonrpc::{
+    OutgoingError, OutgoingNotification, OutgoingRequest, OutgoingResponse,
+};
 use corrode_protocol::{ErrorObject, Incoming, Notification, Request, RequestId};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -119,6 +121,28 @@ impl Client {
         self.outgoing.send(line).map_err(|_| RpcError::Closed)
     }
 }
+
+impl Client {
+    /// Answer a request the server sent us (see [`ServerMessage::Request`]).
+    pub fn respond<T: serde::Serialize>(&self, id: &RequestId, result: &T) -> Result<(), RpcError> {
+        let line = serde_json::to_string(&OutgoingResponse { id, result })?;
+        self.outgoing.send(line).map_err(|_| RpcError::Closed)
+    }
+
+    /// Answer a request from the server with an error, e.g. "not supported".
+    pub fn respond_error(&self, id: &RequestId, code: i64, message: &str) -> Result<(), RpcError> {
+        let error = ErrorObject {
+            code,
+            message: message.to_string(),
+            data: None,
+        };
+        let line = serde_json::to_string(&OutgoingError { id, error: &error })?;
+        self.outgoing.send(line).map_err(|_| RpcError::Closed)
+    }
+}
+
+/// JSON-RPC error code for "method not found".
+pub const METHOD_NOT_FOUND: i64 = -32601;
 
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
@@ -260,6 +284,24 @@ mod tests {
                 method: "account/updated".into(),
                 params: Some(json!({}))
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_server_requests() {
+        let (client, _messages, mut server) = connect();
+        let id = RequestId::Integer(9);
+        client
+            .respond(&id, &json!({"decision": "decline"}))
+            .unwrap();
+        assert_eq!(
+            server.recv().await,
+            json!({"id": 9, "result": {"decision": "decline"}})
+        );
+        client.respond_error(&id, METHOD_NOT_FOUND, "nope").unwrap();
+        assert_eq!(
+            server.recv().await,
+            json!({"id": 9, "error": {"code": -32601, "message": "nope"}})
         );
     }
 

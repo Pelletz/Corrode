@@ -1,10 +1,16 @@
-//! App state: what Corrode currently knows about the app-server.
+//! App state: what Corrode currently knows about the app-server and the
+//! conversation.
 //!
 //! This crate is plain logic: no processes, no async, no GUI. The app feeds it
 //! [`Event`]s and draws whatever is in [`Session`]. That makes it easy to test.
-//! Threads, turns, items and approvals come in later milestones.
 
-use corrode_protocol::{Account, GetAccountResponse, InitializeResponse, Model};
+mod conversation;
+
+pub use conversation::{Conversation, Entry, TurnState};
+
+use corrode_protocol::{
+    Account, GetAccountResponse, InitializeResponse, Model, ServerNotification,
+};
 
 /// Something that happened in the background.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +23,28 @@ pub enum Event {
     AccountFailed(String),
     ModelsLoaded(Vec<Model>),
     ModelsFailed(String),
+    ThreadStarted {
+        thread_id: String,
+        cwd: String,
+        model: String,
+    },
+    ThreadFailed(String),
+    /// The answer to `turn/start`.
+    TurnStarted {
+        thread_id: String,
+        turn_id: String,
+    },
+    TurnFailed {
+        thread_id: String,
+        error: String,
+    },
+    /// A notification from the app-server.
+    Server(ServerNotification),
+    /// Something to show in the conversation, e.g. a declined approval.
+    Notice {
+        thread_id: String,
+        text: String,
+    },
     /// The app-server went away.
     Disconnected,
 }
@@ -40,12 +68,29 @@ pub enum Connection {
     Disconnected,
 }
 
+/// The conversation part of the window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ThreadState {
+    /// No project folder chosen yet.
+    #[default]
+    NoProject,
+    Starting {
+        cwd: String,
+    },
+    Ready(Conversation),
+    Failed {
+        cwd: String,
+        error: String,
+    },
+}
+
 /// Everything the window shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Session {
     pub connection: Connection,
     pub account: Load<GetAccountResponse>,
     pub models: Load<Vec<Model>>,
+    pub thread: ThreadState,
 }
 
 impl Session {
@@ -63,18 +108,84 @@ impl Session {
             Event::AccountFailed(e) => self.account = Load::Failed(e),
             Event::ModelsLoaded(m) => self.models = Load::Ready(m),
             Event::ModelsFailed(e) => self.models = Load::Failed(e),
+            Event::ThreadStarted {
+                thread_id,
+                cwd,
+                model,
+            } => self.thread = ThreadState::Ready(Conversation::new(thread_id, cwd, model)),
+            Event::ThreadFailed(error) => {
+                let cwd = match &self.thread {
+                    ThreadState::Starting { cwd } => cwd.clone(),
+                    _ => String::new(),
+                };
+                self.thread = ThreadState::Failed { cwd, error };
+            }
+            Event::TurnStarted { thread_id, turn_id } => {
+                if let Some(c) = self.conversation_mut(&thread_id) {
+                    c.turn_started(turn_id);
+                }
+            }
+            Event::TurnFailed { thread_id, error } => {
+                if let Some(c) = self.conversation_mut(&thread_id) {
+                    c.turn_failed(error);
+                }
+            }
+            Event::Server(n) => {
+                if let ThreadState::Ready(c) = &mut self.thread {
+                    c.apply(n);
+                }
+            }
+            Event::Notice { thread_id, text } => {
+                if let Some(c) = self.conversation_mut(&thread_id) {
+                    c.notice(text, false);
+                }
+            }
             Event::Disconnected => self.connection = Connection::Disconnected,
+        }
+    }
+
+    /// The UI asks for a new thread in `cwd`.
+    pub fn start_thread(&mut self, cwd: String) {
+        self.thread = ThreadState::Starting { cwd };
+    }
+
+    /// The open conversation, if its id matches. `Option<&mut ..>`: maybe
+    /// nothing, maybe a mutable borrow into `self`.
+    fn conversation_mut(&mut self, thread_id: &str) -> Option<&mut Conversation> {
+        match &mut self.thread {
+            ThreadState::Ready(c) if c.thread_id == thread_id => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The models to offer, or an empty list while loading.
+    pub fn model_list(&self) -> &[Model] {
+        match &self.models {
+            Load::Ready(m) => m,
+            _ => &[],
         }
     }
 }
 
-/// One line describing the signed-in account, for the window.
+/// Short description of the account for the top bar, without the email.
+pub fn account_short(response: &GetAccountResponse) -> String {
+    match &response.account {
+        None if response.requires_openai_auth => "Not signed in".into(),
+        None => "No sign-in needed".into(),
+        Some(Account::Chatgpt { plan_type, .. }) => format!("ChatGPT · {}", capitalize(plan_type)),
+        Some(Account::ApiKey) => "API key".into(),
+        Some(Account::AmazonBedrock) => "Amazon Bedrock".into(),
+        Some(Account::Gcp) => "Google Cloud Vertex AI".into(),
+        Some(Account::Unknown) => "Signed in".into(),
+    }
+}
+
+/// Long description of the account, for a tooltip.
 pub fn account_label(response: &GetAccountResponse) -> String {
     match &response.account {
         None if response.requires_openai_auth => {
             "Not signed in. Run `codex login` in a terminal.".into()
         }
-        None => "No sign-in needed for this provider".into(),
         Some(Account::Chatgpt {
             email,
             plan_type,
@@ -87,10 +198,21 @@ pub fn account_label(response: &GetAccountResponse) -> String {
             }
             s
         }
-        Some(Account::ApiKey) => "API key".into(),
-        Some(Account::AmazonBedrock) => "Amazon Bedrock".into(),
-        Some(Account::Gcp) => "Google Cloud Vertex AI".into(),
-        Some(Account::Unknown) => "Unknown account type".into(),
+        _ => account_short(response),
+    }
+}
+
+/// The Codex version, read from the user agent (`"corrode/0.179.0 (...)"`).
+pub fn codex_version(info: &InitializeResponse) -> Option<&str> {
+    // `?` on an Option: return `None` early if a step finds nothing.
+    info.user_agent.split_whitespace().next()?.split('/').nth(1)
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -103,7 +225,9 @@ mod tests {
             codex_home: "/home/x/.codex".into(),
             platform_family: "unix".into(),
             platform_os: "macos".into(),
-            user_agent: "ua".into(),
+            user_agent:
+                "corrode/0.179.0 (Mac OS 27.2.1; arm64) Apple_Terminal/488.9 (corrode; 0.1.0)"
+                    .into(),
         }
     }
 
@@ -113,6 +237,7 @@ mod tests {
         assert_eq!(s.connection, Connection::Starting);
         assert_eq!(s.account, Load::Loading);
         assert_eq!(s.models, Load::Loading);
+        assert_eq!(s.thread, ThreadState::NoProject);
     }
 
     #[test]
@@ -135,20 +260,58 @@ mod tests {
     }
 
     #[test]
+    fn thread_lifecycle() {
+        let mut s = Session::default();
+        s.start_thread("/p".into());
+        s.apply(Event::ThreadFailed("nope".into()));
+        assert_eq!(
+            s.thread,
+            ThreadState::Failed {
+                cwd: "/p".into(),
+                error: "nope".into()
+            }
+        );
+        s.start_thread("/p".into());
+        s.apply(Event::ThreadStarted {
+            thread_id: "t".into(),
+            cwd: "/p".into(),
+            model: "m".into(),
+        });
+        assert!(matches!(s.thread, ThreadState::Ready(_)));
+        // Events for another thread change nothing.
+        s.apply(Event::Notice {
+            thread_id: "old".into(),
+            text: "x".into(),
+        });
+        let ThreadState::Ready(c) = &s.thread else {
+            unreachable!()
+        };
+        assert!(c.entries.is_empty());
+    }
+
+    #[test]
     fn labels() {
         let signed_out = GetAccountResponse {
             account: None,
             requires_openai_auth: true,
         };
         assert!(account_label(&signed_out).contains("codex login"));
+        assert_eq!(account_short(&signed_out), "Not signed in");
         let chatgpt = GetAccountResponse {
             account: Some(Account::Chatgpt {
                 email: Some("a@b.c".into()),
-                plan_type: "plus".into(),
+                plan_type: "free".into(),
                 workspace_name: None,
             }),
             requires_openai_auth: true,
         };
-        assert_eq!(account_label(&chatgpt), "ChatGPT, a@b.c, plan: plus");
+        assert_eq!(account_label(&chatgpt), "ChatGPT, a@b.c, plan: free");
+        assert_eq!(account_short(&chatgpt), "ChatGPT · Free");
+        assert!(!account_short(&chatgpt).contains('@'));
+    }
+
+    #[test]
+    fn reads_codex_version() {
+        assert_eq!(codex_version(&info()), Some("0.179.0"));
     }
 }

@@ -120,6 +120,20 @@ pub struct OutgoingNotification<'a> {
     pub params: Option<&'a Value>,
 }
 
+/// Our answer to a request from the server.
+#[derive(Serialize)]
+pub struct OutgoingResponse<'a, R> {
+    pub id: &'a RequestId,
+    pub result: &'a R,
+}
+
+/// Our error answer to a request from the server.
+#[derive(Serialize)]
+pub struct OutgoingError<'a> {
+    pub id: &'a RequestId,
+    pub error: &'a ErrorObject,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

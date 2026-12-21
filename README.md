@@ -96,10 +96,10 @@ Sign-in, models and limits come from the same interface (`account/read`, `accoun
 
 | Task | |
 |---|---|
-| Pick a project folder and start a thread | ⏳ |
-| Send a message, stream the answer live | ⏳ |
-| Stop a running turn | ⏳ |
-| Show commands Codex runs and their output | ⏳ |
+| Pick a project folder and start a thread | ✅ |
+| Send a message, stream the answer live | ✅ |
+| Stop a running turn | ✅ |
+| Show commands Codex runs and their output | ✅ |
 
 ### ✅ Milestone 3: "Approvals and changes"
 

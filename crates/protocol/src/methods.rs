@@ -148,6 +148,150 @@ pub struct Model {
     pub is_default: bool,
 }
 
+// ---------------------------------------------------------------------------
+// thread/start  (schemas/v2/ThreadStartParams.json, ThreadStartResponse.json)
+// ---------------------------------------------------------------------------
+
+/// `thread/start`: start a new conversation in a project folder.
+pub enum ThreadStart {}
+
+impl Request for ThreadStart {
+    const METHOD: &'static str = "thread/start";
+    type Params = ThreadStartParams;
+    type Response = ThreadStartResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadStartParams {
+    /// The project folder Codex works in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Model id from `model/list`; `None` = the server's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<ApprovalPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxMode>,
+}
+
+/// When Codex has to ask before doing something (schema: `AskForApproval`,
+/// we only model the simple string forms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalPolicy {
+    Untrusted,
+    OnRequest,
+    Never,
+}
+
+/// What Codex may touch on its own (schema: `SandboxMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadStartResponse {
+    pub thread: Thread,
+    /// The model this thread uses.
+    pub model: String,
+    pub cwd: String,
+}
+
+/// A conversation. Only the id for now; the schema has much more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+}
+
+// ---------------------------------------------------------------------------
+// turn/start, turn/interrupt  (schemas/v2/TurnStart*.json, TurnInterrupt*.json)
+// ---------------------------------------------------------------------------
+
+/// `turn/start`: send a message. Codex answers with notifications.
+pub enum TurnStart {}
+
+impl Request for TurnStart {
+    const METHOD: &'static str = "turn/start";
+    type Params = TurnStartParams;
+    type Response = TurnStartResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnStartParams {
+    pub thread_id: String,
+    pub input: Vec<UserInput>,
+}
+
+/// One piece of what the user sends. Only text for now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UserInput {
+    Text {
+        text: String,
+    },
+    /// Images, files, ... that Corrode can't send yet.
+    #[serde(other)]
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnStartResponse {
+    pub turn: Turn,
+}
+
+/// One round: the user's message and everything Codex does in answer to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    pub status: TurnStatus,
+    #[serde(default)]
+    pub error: Option<TurnError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnStatus {
+    InProgress,
+    Completed,
+    Interrupted,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnError {
+    pub message: String,
+    #[serde(default)]
+    pub additional_details: Option<String>,
+}
+
+/// `turn/interrupt`: stop the running turn.
+pub enum TurnInterrupt {}
+
+impl Request for TurnInterrupt {
+    const METHOD: &'static str = "turn/interrupt";
+    type Params = TurnInterruptParams;
+    /// The answer is an empty object. `IgnoredAny` accepts anything and keeps nothing.
+    type Response = serde::de::IgnoredAny;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnInterruptParams {
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +316,14 @@ mod tests {
                 .collect()
         }
         let requests = methods(include_str!("../../../schemas/ClientRequest.json"));
-        for m in [Initialize::METHOD, AccountRead::METHOD, ModelList::METHOD] {
+        for m in [
+            Initialize::METHOD,
+            AccountRead::METHOD,
+            ModelList::METHOD,
+            ThreadStart::METHOD,
+            TurnStart::METHOD,
+            TurnInterrupt::METHOD,
+        ] {
             assert!(requests.iter().any(|r| r == m), "{m} missing in schema");
         }
         let notifications = methods(include_str!("../../../schemas/ClientNotification.json"));
@@ -272,6 +423,56 @@ mod tests {
                 "isDefault",
             ],
             &[],
+        );
+
+        let s = schema(include_str!("../../../schemas/v2/ThreadStartParams.json"));
+        check_fields(&s, &[], &["cwd", "model", "approvalPolicy", "sandbox"]);
+        let s = schema(include_str!("../../../schemas/v2/ThreadStartResponse.json"));
+        check_fields(&s, &["thread", "model", "cwd"], &[]);
+        check_fields(&s["definitions"]["Thread"], &["id"], &[]);
+
+        let s = schema(include_str!("../../../schemas/v2/TurnStartParams.json"));
+        check_fields(&s, &["threadId", "input"], &[]);
+        let s = schema(include_str!("../../../schemas/v2/TurnStartResponse.json"));
+        check_fields(&s, &["turn"], &[]);
+        check_fields(&s["definitions"]["Turn"], &["id", "status"], &["error"]);
+        check_fields(
+            &s["definitions"]["TurnError"],
+            &["message"],
+            &["additionalDetails"],
+        );
+
+        let s = schema(include_str!("../../../schemas/v2/TurnInterruptParams.json"));
+        check_fields(&s, &["threadId", "turnId"], &[]);
+    }
+
+    /// The string values we send must be allowed by the schema.
+    #[test]
+    fn enum_values_match_schema() {
+        let s = schema(include_str!("../../../schemas/v2/ThreadStartParams.json"));
+        let sandbox = s["definitions"]["SandboxMode"]["enum"].as_array().unwrap();
+        for m in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+            let v = serde_json::to_value(m).unwrap();
+            assert!(sandbox.contains(&v), "{v} not in schema");
+        }
+        let approval = s["definitions"]["AskForApproval"]["oneOf"][0]["enum"]
+            .as_array()
+            .unwrap();
+        for p in [ApprovalPolicy::OnRequest, ApprovalPolicy::Never] {
+            let v = serde_json::to_value(p).unwrap();
+            assert!(approval.contains(&v), "{v} not in schema");
+        }
+    }
+
+    #[test]
+    fn turn_start_serializes_like_the_schema() {
+        let p = TurnStartParams {
+            thread_id: "t".into(),
+            input: vec![UserInput::Text { text: "hi".into() }],
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({"threadId": "t", "input": [{"type": "text", "text": "hi"}]})
         );
     }
 

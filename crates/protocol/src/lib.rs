@@ -14,9 +14,11 @@
 //! Fields we don't model are ignored when deserializing (serde's default),
 //! so new fields in newer Codex versions don't break Corrode.
 
+pub mod events;
 pub mod jsonrpc;
 pub mod methods;
 
+pub use events::*;
 pub use jsonrpc::{ErrorObject, Incoming, ParseError, RequestId};
 pub use methods::*;
 
