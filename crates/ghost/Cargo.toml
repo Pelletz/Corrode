@@ -1,0 +1,10 @@
+[package]
+name = "corrode-ghost"
+description = "Corrode's pixel ghost: sprites and animations, independent of any GUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

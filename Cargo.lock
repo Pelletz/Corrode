@@ -676,6 +676,7 @@ dependencies = [
 name = "corrode"
 version = "0.1.0"
 dependencies = [
+ "corrode-ghost",
  "corrode-protocol",
  "corrode-rpc",
  "corrode-session",
@@ -684,6 +685,10 @@ dependencies = [
  "rfd",
  "tokio",
 ]
+
+[[package]]
+name = "corrode-ghost"
+version = "0.1.0"
 
 [[package]]
 name = "corrode-protocol"

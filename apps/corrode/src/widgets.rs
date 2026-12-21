@@ -241,3 +241,23 @@ pub fn chevron(ui: &mut Ui, openness: f32, color: Color32) {
     ui.painter().line_segment([points[0], points[1]], stroke);
     ui.painter().line_segment([points[1], points[2]], stroke);
 }
+
+/// Show `add` while `visible`; when that changes, the height grows or shrinks
+/// smoothly (clipped) and the content fades. Nothing jumps.
+pub fn reveal(ui: &mut Ui, id: Id, visible: bool, height: f32, add: impl FnOnce(&mut Ui)) {
+    let t = ease(ui, id, visible, 0.25);
+    if t <= 0.0 {
+        return;
+    }
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height * t), Sense::hover());
+    let full = Rect::from_min_size(rect.min, egui::vec2(width, height));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(full)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.multiply_opacity(t);
+    add(&mut child);
+}

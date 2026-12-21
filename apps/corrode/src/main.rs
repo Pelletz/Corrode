@@ -9,6 +9,7 @@
 mod app;
 mod backend;
 mod fonts;
+mod ghost_ui;
 mod markdown;
 mod theme;
 mod widgets;
@@ -20,7 +21,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Corrode")
             .with_inner_size([1100.0, 760.0])
-            .with_min_inner_size([640.0, 420.0]),
+            .with_min_inner_size([640.0, 420.0])
+            // The ghost is the app icon, in the Dock too.
+            .with_icon(std::sync::Arc::new(ghost_ui::icon())),
         ..Default::default()
     };
     eframe::run_native(

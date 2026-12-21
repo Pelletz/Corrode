@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+corrode-ghost.workspace = true
 corrode-protocol.workspace = true
 corrode-rpc.workspace = true
 corrode-session.workspace = true

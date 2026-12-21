@@ -2,7 +2,13 @@
 # und gemeinsame Einstellungen, die alle Crates erben.
 [workspace]
 resolver = "3"
-members = ["apps/corrode", "crates/protocol", "crates/rpc", "crates/session"]
+members = [
+    "apps/corrode",
+    "crates/ghost",
+    "crates/protocol",
+    "crates/rpc",
+    "crates/session",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +20,7 @@ repository = "https://github.com/Pelletz/Corrode"
 # Jede externe Abhängigkeit bekommt ihre Version genau einmal hier.
 # Die Crates schreiben dann nur `serde.workspace = true`.
 [workspace.dependencies]
+corrode-ghost = { path = "crates/ghost" }
 corrode-protocol = { path = "crates/protocol" }
 corrode-rpc = { path = "crates/rpc" }
 corrode-session = { path = "crates/session" }

@@ -7,6 +7,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+use corrode_ghost::{Animator, Scene};
 use corrode_protocol::{CommandStatus, Thread};
 use corrode_session::{
     Connection, Conversation, Entry, Event, Load, Session, ThreadState, TurnState, account_label,
@@ -16,7 +17,7 @@ use eframe::egui::{self, Align, Id, Key, KeyboardShortcut, Layout, Modifiers, Ri
 
 use crate::backend::{Backend, Command};
 use crate::widgets::{self, BoxStyle};
-use crate::{markdown, theme};
+use crate::{ghost_ui, markdown, theme};
 
 /// How long switching between chats takes, in seconds.
 const VIEW_FADE: f64 = 0.18;
@@ -33,6 +34,26 @@ pub struct CorrodeApp {
     model: Option<String>,
     /// What's on screen, and since when. Used to fade in a new view.
     view: (String, f64),
+    /// The ghost in the chat, and which chat it belongs to.
+    ghost: Animator,
+    ghost_thread: Option<String>,
+    /// When the sidebar ghost started its hop (on hover).
+    logo_hop: Option<f64>,
+    /// Where the big ghost on the welcome screen was last drawn.
+    welcome_ghost: Option<egui::Rect>,
+    /// The ghost flying from the welcome screen into the chat: from where, since when.
+    flight: Option<(egui::Rect, f64)>,
+}
+
+/// What the ghost in the chat shows right now.
+#[derive(Clone, Copy)]
+struct GhostNow {
+    scene: Scene,
+    t: f32,
+    /// Something to show (working or finishing), not just idle.
+    active: bool,
+    /// Keep its place but don't draw it (it's still flying in).
+    hidden: bool,
 }
 
 /// What the user clicked this frame. Collected while drawing and handled
@@ -58,6 +79,11 @@ impl CorrodeApp {
             composer: String::new(),
             model: None,
             view: (String::new(), 0.0),
+            ghost: Animator::default(),
+            ghost_thread: None,
+            logo_hop: None,
+            welcome_ghost: None,
+            flight: None,
         }
     }
 
@@ -75,13 +101,13 @@ impl CorrodeApp {
                     thread_id: thread.id,
                 });
             }
-            Action::Send => self.send(),
+            Action::Send => self.send(ctx.input(|i| i.time)),
             Action::Stop => self.stop(),
             Action::Copy(text) => ctx.copy_text(text),
         }
     }
 
-    fn send(&mut self) {
+    fn send(&mut self, now: f64) {
         let text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
@@ -93,6 +119,10 @@ impl CorrodeApp {
                     return; // no folder, nothing to do
                 };
                 self.session.start_thread(cwd.clone(), Some(text.clone()));
+                // The big ghost flies from the middle to its place in the chat.
+                if let Some(from) = self.welcome_ghost {
+                    self.flight = Some((from, now));
+                }
                 self.backend.send(Command::StartThread {
                     cwd,
                     model: self.model.clone(),
@@ -167,6 +197,40 @@ impl eframe::App for CorrodeApp {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         let (fade, just_opened) = self.view_progress(ui.ctx());
+        let now = ui.input(|i| i.time);
+
+        // The chat ghost follows what Codex does in the open chat.
+        let ghost = match &self.session.thread {
+            ThreadState::Ready(c) => {
+                if self.ghost_thread.as_deref() != Some(c.thread_id.as_str()) {
+                    self.ghost.reset();
+                    self.ghost_thread = Some(c.thread_id.clone());
+                }
+                let (scene, t) = self.ghost.update(ghost_ui::activity(c), now);
+                Some(GhostNow {
+                    scene,
+                    t,
+                    active: self.ghost.is_active(),
+                    hidden: self.flight.is_some(),
+                })
+            }
+            _ => None,
+        };
+        // The sidebar ghost hops once when the mouse comes over it.
+        // The small ghost in the sidebar steps aside while the big one is on
+        // the welcome screen (or flying), so there are never two at once.
+        let big_ghost_shown =
+            matches!(self.session.thread, ThreadState::Draft { .. }) || self.flight.is_some();
+        let logo_alpha = widgets::ease(ui, Id::unique("logo-visible"), !big_ghost_shown, 0.3);
+        let logo = match self.logo_hop {
+            Some(start) if now - start < corrode_ghost::scene::DONE_TIME as f64 => {
+                (Scene::Done, (now - start) as f32)
+            }
+            _ => {
+                self.logo_hop = None;
+                (Scene::Idle, now as f32)
+            }
+        };
 
         let mut actions = Vec::new();
         if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -181,7 +245,12 @@ impl eframe::App for CorrodeApp {
                     .fill(theme::SIDEBAR)
                     .inner_margin(egui::Margin::symmetric(10, 14)),
             )
-            .show(ui, |ui| sidebar(ui, &self.session, &mut actions));
+            .show(ui, |ui| {
+                let hovered = sidebar(ui, &self.session, logo, logo_alpha, &mut actions);
+                if hovered && logo_alpha > 0.9 && self.logo_hop.is_none() {
+                    self.logo_hop = Some(now);
+                }
+            });
 
         egui::Panel::bottom("composer")
             .frame(
@@ -206,23 +275,36 @@ impl eframe::App for CorrodeApp {
                 });
             });
 
+        // Where the ghosts end up this frame (filled while drawing).
+        let mut welcome_rect = None;
+        let mut spot = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| {
+                let flying = self.flight.is_some();
                 // The new view fades in and slides up a little.
                 ui.multiply_opacity(fade);
                 ui.add_space((1.0 - fade) * 10.0);
                 match &self.session.thread {
-                    ThreadState::Draft { .. } => welcome(ui),
+                    ThreadState::Draft { .. } => {
+                        welcome_rect = Some(welcome(ui, &self.session.connection, now));
+                    }
                     ThreadState::Starting { cwd, pending } => column(ui, |ui| {
                         ui.add_space(28.0);
                         if let Some(text) = pending {
                             user_bubble(ui, text);
                         }
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            spot = Some(ghost_ui::stage_ex(
+                                ui,
+                                Scene::Walking,
+                                now as f32,
+                                ghost_ui::CHAT_UNIT,
+                                0,
+                                flying,
+                            ));
                             ui.label(
-                                RichText::new(format!("Opening {}", folder_name(cwd)))
+                                RichText::new(format!("Opening {}…", folder_name(cwd)))
                                     .color(theme::WEAK),
                             );
                         });
@@ -236,9 +318,22 @@ impl eframe::App for CorrodeApp {
                             actions.push(Action::NewChat(Some(cwd.clone())));
                         }
                     }),
-                    ThreadState::Ready(c) => conversation(ui, c, just_opened, &mut actions),
+                    ThreadState::Ready(c) => {
+                        spot = conversation(ui, c, just_opened, ghost, &mut actions);
+                    }
                 }
             });
+
+        self.welcome_ghost = welcome_rect;
+        // The flying ghost, above everything, until it has landed.
+        if let Some((from, start)) = self.flight {
+            let p = ((now - start) / ghost_ui::FLIGHT_TIME) as f32;
+            let to = spot.unwrap_or(from);
+            ghost_ui::paint_flight(ui.ctx(), from, to, p, now as f32);
+            if (p >= 1.0 && spot.is_some()) || now - start > 3.0 {
+                self.flight = None;
+            }
+        }
 
         let ctx = ui.ctx().clone();
         for action in actions {
@@ -251,7 +346,14 @@ impl eframe::App for CorrodeApp {
 // Sidebar
 // ---------------------------------------------------------------------------
 
-fn sidebar(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
+/// Returns `true` when the mouse is over the logo ghost.
+fn sidebar(
+    ui: &mut egui::Ui,
+    session: &Session,
+    logo: (Scene, f32),
+    logo_alpha: f32,
+    actions: &mut Vec<Action>,
+) -> bool {
     // Status sits at the bottom; panels inside the sidebar keep it there and
     // give the list above whatever height is left.
     egui::Panel::bottom("sidebar_status")
@@ -263,12 +365,22 @@ fn sidebar(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
         }))
         .show(ui, |ui| status(ui, session));
 
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        ui.label(RichText::new("●").color(theme::ACCENT).size(16.0));
-        ui.label(RichText::new("Corrode").size(18.0).color(theme::TEXT));
-    });
-    ui.add_space(12.0);
+    let logo_hovered = ui
+        .horizontal(|ui| {
+            ui.add_space(8.0);
+            // Fades out (keeping its space) while the big ghost is shown.
+            let r = ui
+                .scope(|ui| {
+                    ui.multiply_opacity(logo_alpha);
+                    ghost_ui::logo(ui, logo.0, logo.1)
+                })
+                .inner;
+            ui.add_space(2.0);
+            ui.label(RichText::new("Corrode").size(18.0).color(theme::TEXT));
+            r.hovered()
+        })
+        .inner;
+    ui.add_space(8.0);
 
     let connected = matches!(session.connection, Connection::Connected(_));
     let new_chat = widgets::boxed_row(ui, 34.0, BoxStyle::CARD, false, connected, |ui| {
@@ -343,6 +455,7 @@ fn sidebar(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
                 }
             }
         });
+    logo_hovered
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -415,17 +528,24 @@ fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     .inner
 }
 
-fn welcome(ui: &mut egui::Ui) {
+/// Returns where the ghost is drawn.
+fn welcome(ui: &mut egui::Ui, connection: &Connection, now: f64) -> egui::Rect {
+    let (scene, text) = match connection {
+        Connection::Starting => (Scene::Walking, "Waking up…"),
+        Connection::Connected(_) => (Scene::Idle, "What are we building?"),
+        Connection::Failed(_) | Connection::Disconnected => {
+            (Scene::Sleeping, "Codex isn't running")
+        }
+    };
     ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.38);
-        ui.label(RichText::new("●").color(theme::ACCENT).size(34.0));
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("What are we building?")
-                .size(28.0)
-                .color(theme::TEXT),
-        );
-    });
+        let size = ghost_ui::stage_size(ghost_ui::WELCOME_UNIT);
+        ui.add_space((ui.available_height() * 0.42 - size.y).max(16.0));
+        let rect = ghost_ui::stage_centered(ui, scene, now as f32, ghost_ui::WELCOME_UNIT);
+        ui.add_space(8.0);
+        ui.label(RichText::new(text).size(28.0).color(theme::TEXT));
+        rect
+    })
+    .inner
 }
 
 /// The user's message: a rounded bubble on the right that fits its text.
@@ -450,7 +570,13 @@ fn user_bubble(ui: &mut egui::Ui, text: &str) {
     ui.add_space(20.0);
 }
 
-fn conversation(ui: &mut egui::Ui, c: &Conversation, just_opened: bool, actions: &mut Vec<Action>) {
+fn conversation(
+    ui: &mut egui::Ui,
+    c: &Conversation,
+    just_opened: bool,
+    ghost: Option<GhostNow>,
+    actions: &mut Vec<Action>,
+) -> Option<egui::Rect> {
     // Each chat has its own scroll position, so switching never slides
     // from where the previous chat was.
     let mut area = egui::ScrollArea::vertical()
@@ -463,6 +589,7 @@ fn conversation(ui: &mut egui::Ui, c: &Conversation, just_opened: bool, actions:
         area = area.vertical_scroll_offset(1.0e9);
     }
     area.show(ui, |ui| {
+        let mut spot = None;
         column(ui, |ui| {
             ui.add_space(28.0);
             if c.entries.is_empty() {
@@ -478,11 +605,17 @@ fn conversation(ui: &mut egui::Ui, c: &Conversation, just_opened: bool, actions:
             let last = groups.len().saturating_sub(1);
             for (i, group) in groups.into_iter().enumerate() {
                 let running = i == last && c.is_busy();
-                turn_ui(ui, &c.thread_id, i, group, running, c, actions);
+                let ghost = if i == last { ghost } else { None };
+                if let Some(rect) = turn_ui(ui, &c.thread_id, i, group, running, c, ghost, actions)
+                {
+                    spot = Some(rect);
+                }
             }
             ui.add_space(20.0);
         });
-    });
+        spot
+    })
+    .inner
 }
 
 /// The entries of one turn: the user's message and what followed it.
@@ -522,6 +655,7 @@ fn make_group(entries: &[Entry]) -> TurnGroup<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn turn_ui(
     ui: &mut egui::Ui,
     thread_id: &str,
@@ -529,8 +663,9 @@ fn turn_ui(
     group: TurnGroup<'_>,
     running: bool,
     c: &Conversation,
+    ghost: Option<GhostNow>,
     actions: &mut Vec<Action>,
-) {
+) -> Option<egui::Rect> {
     if let Some(text) = group.user {
         user_bubble(ui, text);
     }
@@ -561,15 +696,6 @@ fn turn_ui(
         for e in &work {
             work_ui(ui, e);
         }
-        ui.horizontal(|ui| {
-            ui.spinner();
-            let secs = c.elapsed_secs().unwrap_or(0);
-            let text = c
-                .status_line
-                .clone()
-                .unwrap_or_else(|| format!("Thinking… {secs}s"));
-            ui.label(RichText::new(text).color(theme::WEAK));
-        });
     } else if !work.is_empty() || matches!(duration, Some(Some(_))) {
         let id = Id::unique(("work", thread_id, index));
         let openness = widgets::openness(ui, id);
@@ -617,7 +743,69 @@ fn turn_ui(
             notice(ui, text, *is_error);
         }
     }
+
+    // The ghost shows what Codex is doing, and finishes with a little
+    // animation after the answer. Its row grows and shrinks smoothly.
+    let mut spot = None;
+    if let Some(g) = ghost {
+        let visible = running || g.active;
+        let height = ghost_ui::stage_size(ghost_ui::CHAT_UNIT).y;
+        widgets::reveal(
+            ui,
+            Id::unique(("ghost", thread_id)),
+            visible,
+            height,
+            |ui| {
+                spot = Some(ghost_ui::stage_ex(
+                    ui,
+                    g.scene,
+                    g.t,
+                    ghost_ui::CHAT_UNIT,
+                    0,
+                    g.hidden,
+                ));
+                ui.add_space(6.0);
+                let text = c
+                    .status_line
+                    .clone()
+                    .unwrap_or_else(|| ghost_label(g.scene, c, group.rest));
+                ui.label(RichText::new(text).color(theme::WEAK));
+            },
+        );
+    }
     ui.add_space(26.0);
+    spot
+}
+
+/// What the ghost's row says next to it.
+fn ghost_label(scene: Scene, c: &Conversation, turn: &[Entry]) -> String {
+    let secs = c
+        .elapsed_secs()
+        .map(|s| format!(" {s}s"))
+        .unwrap_or_default();
+    match scene {
+        Scene::Thinking => format!("Thinking…{secs}"),
+        Scene::Idea => "Got it!".into(),
+        Scene::LaptopOut | Scene::Typing => format!("Writing…{secs}"),
+        Scene::Terminal => {
+            let running = turn.iter().rev().find_map(|e| match e {
+                Entry::Command {
+                    command,
+                    status: CommandStatus::InProgress,
+                    ..
+                } => Some(display_command(command)),
+                _ => None,
+            });
+            match running {
+                Some(cmd) => format!("Running {cmd}"),
+                None => format!("Running a command…{secs}"),
+            }
+        }
+        Scene::LaptopIn => "Wrapping up…".into(),
+        Scene::Done => "Done".into(),
+        Scene::Failed => "That didn't work".into(),
+        Scene::Idle | Scene::Walking | Scene::Sleeping => String::new(),
+    }
 }
 
 /// A notice in a soft box: ⚠ for errors, ⓘ otherwise.
