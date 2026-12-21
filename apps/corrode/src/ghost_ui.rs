@@ -188,25 +188,52 @@ pub fn activity(c: &Conversation) -> Activity {
     }
 }
 
-/// The window and Dock icon: the ghost, 8 × 8 scaled up to 256 × 256.
+/// The app icon: a white ghost on a pastel pink tile with rounded corners,
+/// in the proportions macOS uses for app icons. Pink all around the ghost.
 pub fn icon() -> egui::IconData {
-    let scale = 28;
-    let pad = (256 - 8 * scale) / 2;
-    let size = 256usize;
-    let mut rgba = vec![0u8; size * size * 4];
+    const SIZE: usize = 512;
+    // The tile leaves room around it, like every macOS icon.
+    let margin = 50.0;
+    let radius = 92.0;
+    let pink = crate::theme::ACCENT;
+    let dark = [40, 28, 32, 255];
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    // The tile, with soft edges: each pixel's coverage by the rounded square.
+    let half = (SIZE as f32 - 2.0 * margin) / 2.0;
+    let center = SIZE as f32 / 2.0;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = (x as f32 + 0.5 - center).abs() - (half - radius);
+            let py = (y as f32 + 0.5 - center).abs() - (half - radius);
+            let outside = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt() + px.max(py).min(0.0);
+            let alpha = (radius - outside + 0.5).clamp(0.0, 1.0);
+            let i = (y * SIZE + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[pink.r(), pink.g(), pink.b(), (alpha * 255.0) as u8]);
+        }
+    }
+
+    // The ghost in white: its eyes are just the pupils.
+    let unit = 26;
+    let pad = (SIZE - 8 * unit) / 2;
     for p in sprites::ghost(sprites::Eyes::Right, false, 0, 0) {
-        for dy in 0..scale {
-            for dx in 0..scale {
-                let x = pad + p.x as usize * scale + dx;
-                let y = pad + p.y as usize * scale + dy;
-                let i = (y * size + x) * 4;
-                rgba[i..i + 4].copy_from_slice(&p.color);
+        let color = if p.color == sprites::BLACK {
+            dark
+        } else {
+            [255, 255, 255, 255]
+        };
+        for dy in 0..unit {
+            for dx in 0..unit {
+                let x = pad + p.x as usize * unit + dx;
+                let y = pad + p.y as usize * unit + dy;
+                let i = (y * SIZE + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&color);
             }
         }
     }
     egui::IconData {
         rgba,
-        width: size as u32,
-        height: size as u32,
+        width: SIZE as u32,
+        height: SIZE as u32,
     }
 }
