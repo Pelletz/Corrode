@@ -14,6 +14,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-57606a?style=flat-square&labelColor=24292f" alt="License: MIT"></a>
 </p>
 
+<p align="center"><img src="assets/screenshot.png" width="900" alt="Corrode's window: a sidebar with recent chats, the ghost on the welcome screen and the composer"></p>
+
 > [!NOTE]
 > Corrode is an independent project and is not affiliated with, endorsed by or sponsored by OpenAI. Codex is a trademark of OpenAI.
 
