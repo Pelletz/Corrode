@@ -179,6 +179,102 @@ mod tests {
         assert!(notifications.iter().any(|n| n == Initialized::METHOD));
     }
 
+    /// Checks one of our hand-written types against the official schema.
+    ///
+    /// `required`: fields our type always expects (no `Option`). They must be
+    /// required in the schema too, otherwise a real answer could lack them.
+    /// `optional`: fields we read as `Option`. They must at least exist.
+    /// If a newer Codex renames or drops a field, this test fails after
+    /// regenerating `schemas/`, before Corrode breaks at runtime.
+    fn check_fields(object: &Value, required: &[&str], optional: &[&str]) {
+        let props = object["properties"].as_object().expect("no properties");
+        let schema_required: Vec<&str> = object["required"]
+            .as_array()
+            .map(|r| r.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for f in required {
+            assert!(
+                props.contains_key(*f),
+                "field `{f}` is gone from the schema"
+            );
+            assert!(
+                schema_required.contains(f),
+                "field `{f}` is no longer required in the schema"
+            );
+        }
+        for f in optional {
+            assert!(
+                props.contains_key(*f),
+                "field `{f}` is gone from the schema"
+            );
+        }
+    }
+
+    fn schema(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn types_match_schema() {
+        let s = schema(include_str!("../../../schemas/v1/InitializeParams.json"));
+        check_fields(&s, &["clientInfo"], &[]);
+        check_fields(
+            &s["definitions"]["ClientInfo"],
+            &["name", "version"],
+            &["title"],
+        );
+
+        let s = schema(include_str!("../../../schemas/v1/InitializeResponse.json"));
+        check_fields(
+            &s,
+            &["codexHome", "platformFamily", "platformOs", "userAgent"],
+            &[],
+        );
+
+        let s = schema(include_str!("../../../schemas/v2/GetAccountParams.json"));
+        check_fields(&s, &[], &["refreshToken"]);
+
+        let s = schema(include_str!("../../../schemas/v2/GetAccountResponse.json"));
+        check_fields(&s, &["requiresOpenaiAuth"], &["account"]);
+        let chatgpt = s["definitions"]["Account"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["enum"][0] == "chatgpt")
+            .expect("no chatgpt account in schema");
+        check_fields(chatgpt, &["email", "planType", "type"], &["workspaceName"]);
+        let account_types: Vec<&str> = s["definitions"]["Account"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["properties"]["type"]["enum"][0].as_str())
+            .collect();
+        for t in ["apiKey", "chatgpt", "amazonBedrock", "gcp"] {
+            assert!(
+                account_types.contains(&t),
+                "account type `{t}` is gone from the schema"
+            );
+        }
+
+        let s = schema(include_str!("../../../schemas/v2/ModelListParams.json"));
+        check_fields(&s, &[], &["cursor", "includeHidden", "limit"]);
+
+        let s = schema(include_str!("../../../schemas/v2/ModelListResponse.json"));
+        check_fields(&s, &["data"], &["nextCursor"]);
+        check_fields(
+            &s["definitions"]["Model"],
+            &[
+                "id",
+                "model",
+                "displayName",
+                "description",
+                "hidden",
+                "isDefault",
+            ],
+            &[],
+        );
+    }
+
     #[test]
     fn initialize_params_are_camel_case() {
         let p = InitializeParams {

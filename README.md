@@ -86,11 +86,11 @@ Sign-in, models and limits come from the same interface (`account/read`, `accoun
 
 | Task | |
 |---|---|
-| Cargo workspace, CI with `fmt`, `clippy` and tests | ⏳ |
-| Start `codex app-server`, read and write JSON-RPC messages | ⏳ |
-| Handshake: `initialize` and `initialized` | ⏳ |
-| Show the signed-in account and available models | ⏳ |
-| Rust types generated from the official JSON schema | ⏳ |
+| Cargo workspace, CI with `fmt`, `clippy` and tests | ✅ |
+| Start `codex app-server`, read and write JSON-RPC messages | ✅ |
+| Handshake: `initialize` and `initialized` | ✅ |
+| Show the signed-in account and available models | ✅ |
+| Rust types checked against the official JSON schema | ✅ |
 
 ### 💬 Milestone 2: "First conversation"
 
@@ -150,7 +150,7 @@ cd corrode
 cargo run --release
 ```
 
-Corrode looks for `codex` on your `PATH`. You can point it at another binary in the settings.
+Corrode looks for `codex` on your `PATH`. To use another binary, set the `CORRODE_CODEX` environment variable to its path.
 
 ---
 
@@ -162,10 +162,10 @@ Corrode looks for `codex` on your `PATH`. You can point it at another binary in 
 |---|---|---|
 | `apps/corrode` | Window, screens, keyboard control | `eframe`, `egui` |
 | `crates/rpc` | Starting the app-server, JSON-RPC over stdio | `tokio`, `serde_json` |
-| `crates/protocol` | Message types, generated from `codex app-server generate-json-schema` | `serde`, `typify` |
+| `crates/protocol` | Message types, checked against `codex app-server generate-json-schema` | `serde` |
 | `crates/session` | Threads, turns, items and pending approvals as app state | `serde` |
 
-**Why generate the types?** The app-server protocol is large and keeps growing. Generating Rust types from the official schema keeps Corrode in step with Codex instead of guessing field names by hand.
+**Why hand-written types?** The app-server protocol is large and keeps growing. Corrode only models the fields it shows and keeps the official schema in `schemas/`. A test checks the types against it, so a renamed or removed field shows up when the schema is updated, not as a crash. Generated types would reject any new value a newer Codex adds.
 
 Names and crates may still change.
 

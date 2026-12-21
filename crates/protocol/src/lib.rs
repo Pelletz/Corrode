@@ -2,7 +2,13 @@
 //!
 //! The types here are written by hand and follow the official schema in
 //! `schemas/` (generated with `codex app-server generate-json-schema`).
-//! Milestone 1 only needs a handful of them. Field names in the schema are
+//! A test (`types_match_schema`) checks them against that schema.
+//!
+//! Why by hand and not generated (e.g. with typify)? Generated enums are
+//! closed: one new value in a newer Codex (a new plan, a new reasoning level)
+//! would make a whole answer fail to parse. By hand we only model what we
+//! show, keep strings where the list grows often, and add `#[serde(other)]`
+//! fallbacks. It's also easier to read while learning Rust. Field names in the schema are
 //! camelCase, so the structs use `#[serde(rename_all = "camelCase")]`.
 //!
 //! Fields we don't model are ignored when deserializing (serde's default),
