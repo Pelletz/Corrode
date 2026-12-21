@@ -358,24 +358,6 @@ impl Session {
         }
     }
 
-    /// Project folders used by recent conversations, newest first, no repeats.
-    ///
-    /// Leaves out the scratch folders the Codex app makes for chats without a
-    /// project (`~/Documents/Codex/<date>/<slug>`).
-    pub fn projects(&self, max: usize) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for t in self.thread_list() {
-            let scratch = t.cwd.contains("/Documents/Codex/");
-            if !t.cwd.is_empty() && !scratch && !out.contains(&t.cwd) {
-                out.push(t.cwd.clone());
-                if out.len() == max {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
     /// The open conversation, if its id matches. `Option<&mut ..>`: maybe
     /// nothing, maybe a mutable borrow into `self`.
     fn conversation_mut(&mut self, thread_id: &str) -> Option<&mut Conversation> {
@@ -532,28 +514,6 @@ mod tests {
         };
         assert_eq!(c.entries, vec![Entry::User("hi".into())]);
         assert_eq!(c.turn, TurnState::Starting);
-    }
-
-    #[test]
-    fn projects_come_from_recent_threads() {
-        let mut s = Session::default();
-        let t = |id: &str, cwd: &str| Thread {
-            id: id.into(),
-            name: None,
-            preview: String::new(),
-            cwd: cwd.into(),
-            updated_at: 0,
-            turns: vec![],
-        };
-        s.apply(Event::ThreadsLoaded(vec![
-            t("1", "/a"),
-            t("2", "/b"),
-            t("3", "/a"),
-            t("4", ""),
-            t("5", "/Users/p/Documents/Codex/2026-12-16/ich-m"),
-        ]));
-        assert_eq!(s.projects(5), vec!["/a".to_string(), "/b".to_string()]);
-        assert_eq!(s.projects(1), vec!["/a".to_string()]);
     }
 
     #[test]

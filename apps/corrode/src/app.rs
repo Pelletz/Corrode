@@ -605,29 +605,6 @@ fn sidebar(
         actions.push(Action::NewChat(session.cwd().map(String::from)));
     }
 
-    section(ui, "Projects");
-    let projects = session.projects(5);
-    for project in &projects {
-        let name = folder_name(project);
-        // Two folders with the same name: show the parent folder too.
-        let twin = projects.iter().filter(|p| folder_name(p) == name).count() > 1;
-        let selected = matches!(session.thread, ThreadState::Draft { .. })
-            && session.cwd() == Some(project.as_str());
-        let row = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
-            icons::icon(ui, Icon::Folder, theme::WEAK);
-            ui.add(egui::Label::new(RichText::new(&name).color(theme::TEXT)).truncate());
-            if twin {
-                ui.add(
-                    egui::Label::new(RichText::new(parent_name(project)).color(theme::WEAK))
-                        .truncate(),
-                );
-            }
-        });
-        if row.on_hover_text(short_path(project)).clicked() {
-            actions.push(Action::NewChat(Some(project.clone())));
-        }
-    }
-
     section(ui, "Recent");
     if let Some(e) = &session.sidebar_error {
         ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
@@ -1874,14 +1851,6 @@ fn folder_name(path: &str) -> String {
         .map_or(path.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// `/Users/paul/Desktop/test` → `Desktop`
-fn parent_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .parent()
-        .map(|p| folder_name(&p.to_string_lossy()))
-        .unwrap_or_default()
-}
-
 /// `8000` → `8s`, `95000` → `1m 35s`
 fn format_duration(ms: i64) -> String {
     let secs = (ms / 1000).max(1);
@@ -1942,7 +1911,6 @@ mod tests {
     #[test]
     fn folder_names() {
         assert_eq!(folder_name("/Users/p/Desktop/test"), "test");
-        assert_eq!(parent_name("/Users/p/Desktop/test"), "Desktop");
     }
 
     #[test]
