@@ -898,7 +898,7 @@ fn sidebar(
                     }
                     // Right-click: a small menu for this chat.
                     widgets::menu(&row).show(|ui| {
-                        if widgets::menu_item(ui, Icon::Pencil, "Rename", theme::WEAK).clicked() {
+                        if widgets::menu_item(ui, Icon::Pencil, "Rename", theme::TEXT).clicked() {
                             actions.push(Action::AskRename(thread.clone()));
                             ui.close();
                         }
@@ -908,7 +908,7 @@ fn sidebar(
                         } else {
                             (Icon::Archive, "Archive")
                         };
-                        if widgets::menu_item(ui, icon, label, theme::WEAK).clicked() {
+                        if widgets::menu_item(ui, icon, label, theme::TEXT).clicked() {
                             if archived {
                                 actions.push(Action::Unarchive(thread.clone()));
                             } else {
@@ -1058,33 +1058,6 @@ fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
                 egui::Popup::menu(&account)
                     .frame(widgets::menu_frame())
                     .show(|ui| {
-                        ui.set_min_width(220.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(6.0);
-                            ui.painter().circle_filled(
-                                ui.cursor().left_top() + egui::vec2(18.0, 18.0),
-                                18.0,
-                                if signed_in {
-                                    theme::ACCENT
-                                } else {
-                                    theme::CHIP_HOVER
-                                },
-                            );
-                            ui.add_space(36.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(account_name_from_session(session))
-                                        .size(14.0)
-                                        .color(theme::TEXT),
-                                );
-                                ui.label(
-                                    RichText::new(account_detail_from_session(session))
-                                        .small()
-                                        .color(theme::WEAK),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
                         if signed_in {
                             if widgets::menu_item(ui, Icon::User, "Profile", theme::TEXT).clicked()
                             {
@@ -1103,7 +1076,7 @@ fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
                                 actions.push(Action::AskLogout);
                                 ui.close();
                             }
-                        } else if widgets::menu_item(ui, Icon::User, "Log in", theme::ACCENT)
+                        } else if widgets::menu_item(ui, Icon::User, "Log in", theme::TEXT)
                             .clicked()
                         {
                             actions.push(Action::Login);
