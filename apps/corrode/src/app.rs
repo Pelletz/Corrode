@@ -53,6 +53,8 @@ pub struct CorrodeApp {
     rename_text: String,
     /// "Give Codex full access?" is open.
     confirm_full: bool,
+    /// Show archived chats instead of recent chats in the sidebar.
+    show_archived: bool,
 }
 
 /// What the ghost in the chat shows right now.
@@ -80,6 +82,8 @@ enum Action {
     AskRename(Thread),
     Archive(Thread),
     Unarchive(Thread),
+    ShowArchived,
+    ShowRecent,
     Login,
     Logout,
     /// The user answered an approval card.
@@ -109,6 +113,7 @@ impl CorrodeApp {
             rename_thread: None,
             rename_text: String::new(),
             confirm_full: false,
+            show_archived: false,
         }
     }
 
@@ -140,6 +145,8 @@ impl CorrodeApp {
             Action::Unarchive(thread) => self.backend.send(Command::Unarchive {
                 thread_id: thread.id,
             }),
+            Action::ShowArchived => self.show_archived = true,
+            Action::ShowRecent => self.show_archived = false,
             Action::Login => self.backend.send(Command::Login),
             Action::Logout => self.backend.send(Command::Logout),
             Action::Answer(id, decision) => self.answer(&id, decision),
@@ -542,7 +549,14 @@ impl eframe::App for CorrodeApp {
                     .inner_margin(egui::Margin::symmetric(10, 14)),
             )
             .show(ui, |ui| {
-                let hovered = sidebar(ui, &self.session, logo, logo_alpha, &mut actions);
+                let hovered = sidebar(
+                    ui,
+                    &self.session,
+                    logo,
+                    logo_alpha,
+                    self.show_archived,
+                    &mut actions,
+                );
                 if hovered && logo_alpha > 0.9 && self.logo_hop.is_none() {
                     self.logo_hop = Some(now);
                 }
@@ -654,6 +668,7 @@ fn sidebar(
     session: &Session,
     logo: (Scene, f32),
     logo_alpha: f32,
+    show_archived: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
     // Status sits at the bottom; panels inside the sidebar keep it there and
@@ -693,10 +708,25 @@ fn sidebar(
         actions.push(Action::NewChat(session.cwd().map(String::from)));
     }
 
-    section(ui, "Recent");
+    if show_archived {
+        let back = widgets::boxed_row(ui, 30.0, BoxStyle::ROW, false, true, |ui| {
+            ui.label(RichText::new("‹  Recent").color(theme::WEAK));
+        });
+        if back.clicked() {
+            actions.push(Action::ShowRecent);
+        }
+        section(ui, "Archive");
+    } else {
+        section(ui, "Recent");
+    }
     if let Some(e) = &session.sidebar_error {
         ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
     }
+    let threads: Vec<_> = session
+        .thread_list()
+        .iter()
+        .filter(|thread| thread.archived == show_archived)
+        .collect();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match &session.threads {
@@ -708,11 +738,16 @@ fn sidebar(
                 ui.label(RichText::new("  Could not load chats").color(theme::WEAK))
                     .on_hover_text(e);
             }
-            _ if session.thread_list().is_empty() => {
-                ui.label(RichText::new("  No chats yet").color(theme::WEAK));
+            _ if threads.is_empty() => {
+                let empty = if show_archived {
+                    "  No archived chats"
+                } else {
+                    "  No chats yet"
+                };
+                ui.label(RichText::new(empty).color(theme::WEAK));
             }
             _ => {
-                for thread in session.thread_list() {
+                for thread in threads {
                     let selected = session.thread_id() == Some(thread.id.as_str());
                     let row =
                         widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
@@ -730,17 +765,15 @@ fn sidebar(
                     }
                     // Right-click: a small menu for this chat.
                     widgets::menu(&row).show(|ui| {
-                        if widgets::menu_item(ui, Icon::Pencil, "Rename", theme::WEAK).clicked() {
+                        if !thread.archived
+                            && widgets::menu_item(ui, Icon::Pencil, "Rename", theme::WEAK).clicked()
+                        {
                             actions.push(Action::AskRename(thread.clone()));
                             ui.close();
                         }
                         let archived = thread.archived;
-                        let (icon, label) = if archived {
-                            (Icon::Archive, "Unarchive")
-                        } else {
-                            (Icon::Archive, "Archive")
-                        };
-                        if widgets::menu_item(ui, icon, label, theme::WEAK).clicked() {
+                        let label = if archived { "Unarchive" } else { "Archive" };
+                        if widgets::menu_item(ui, Icon::Archive, label, theme::WEAK).clicked() {
                             if archived {
                                 actions.push(Action::Unarchive(thread.clone()));
                             } else {
@@ -799,9 +832,9 @@ fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
         if !hover.is_empty() {
             r.on_hover_text(hover);
         }
-        if let Load::Ready(a) = &session.account {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            if let Load::Ready(a) = &session.account {
                 // The email only shows on hover, so screenshots stay clean.
                 let account = ui
                     .add(
@@ -820,8 +853,27 @@ fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
                         actions.push(Action::Login);
                     }
                 }
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        let settings = ui
+            .add(
+                egui::Button::new(RichText::new("Settings").small().color(theme::WEAK))
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(6),
+            )
+            .on_hover_text("Settings");
+        egui::Popup::menu(&settings)
+            .frame(widgets::menu_frame())
+            .show(|ui| {
+                if widgets::menu_item(ui, Icon::Archive, "Archive", theme::WEAK).clicked() {
+                    actions.push(Action::ShowArchived);
+                    ui.close();
+                }
             });
-        }
     });
     if let Connection::Failed(e) = &session.connection {
         ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
