@@ -188,15 +188,14 @@ pub fn activity(c: &Conversation) -> Activity {
     }
 }
 
-/// The app icon: a white ghost on a pastel pink tile with rounded corners,
-/// in the proportions macOS uses for app icons. Pink all around the ghost.
+/// The app icon: the pink ghost on a black tile with rounded corners, in
+/// the proportions macOS uses for app icons. Black all around the ghost.
 pub fn icon() -> egui::IconData {
     const SIZE: usize = 512;
     // The tile leaves room around it, like every macOS icon.
     let margin = 50.0;
     let radius = 92.0;
-    let pink = crate::theme::ACCENT;
-    let dark = [40, 28, 32, 255];
+    let tile = [16, 16, 16];
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
     // The tile, with soft edges: each pixel's coverage by the rounded square.
@@ -209,19 +208,15 @@ pub fn icon() -> egui::IconData {
             let outside = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt() + px.max(py).min(0.0);
             let alpha = (radius - outside + 0.5).clamp(0.0, 1.0);
             let i = (y * SIZE + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&[pink.r(), pink.g(), pink.b(), (alpha * 255.0) as u8]);
+            rgba[i..i + 4].copy_from_slice(&[tile[0], tile[1], tile[2], (alpha * 255.0) as u8]);
         }
     }
 
-    // The ghost in white: its eyes are just the pupils.
+    // The ghost, exactly as in the app.
     let unit = 26;
     let pad = (SIZE - 8 * unit) / 2;
     for p in sprites::ghost(sprites::Eyes::Right, false, 0, 0) {
-        let color = if p.color == sprites::BLACK {
-            dark
-        } else {
-            [255, 255, 255, 255]
-        };
+        let color = p.color;
         for dy in 0..unit {
             for dx in 0..unit {
                 let x = pad + p.x as usize * unit + dx;
