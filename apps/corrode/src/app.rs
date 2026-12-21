@@ -464,6 +464,8 @@ impl eframe::App for CorrodeApp {
             });
 
         egui::Panel::bottom("composer")
+            // No line above it: the composer card is enough of an edge.
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
