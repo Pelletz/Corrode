@@ -134,6 +134,17 @@ pub const BUBBLE: [&str; 5] = [
     ".bbbbbbb.", //
 ];
 
+/// A sign with a "?", held up while Codex waits for an answer.
+pub const SIGN: [&str; 7] = [
+    "bbbbbbb", //
+    "bbkkkbb", //
+    "bbbbkbb", //
+    "bbbkkbb", //
+    "bbbkbbb", //
+    "bbbbbbb", //
+    "bbbkbbb", //
+];
+
 pub const BULB: [&str; 4] = [
     ".yy.", //
     "yYYy", //

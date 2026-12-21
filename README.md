@@ -25,13 +25,15 @@ Corrode is a thin client. It starts `codex app-server` as a child process and ta
 
 - Start a conversation in any project folder and choose the model
 - Answers stream in live, rendered as Markdown with tables and code blocks
-- Commands Codex runs are shown with their output
+- Commands Codex runs are shown with their output, file changes as diffs
+- Approve commands and file changes in the chat (⌘⏎ to allow)
+- Three access levels per chat: read-only, workspace, and full access behind a confirmation
 - Stop a running turn at any time
 - Resume and delete recent conversations from the sidebar
 - An animated pixel ghost shows what the agent is currently doing
 
 > [!IMPORTANT]
-> Corrode is in early development. Conversations currently run in a read-only sandbox, and approval requests are declined automatically until the approval UI is finished.
+> Corrode is in early development. Expect rough edges, and review what you approve.
 
 ## Architecture
 
@@ -60,7 +62,7 @@ The protocol types are written by hand and only cover what Corrode uses. Tests c
 |---|---|---|
 | **0.1** Protocol | App-server process, handshake, account and model list, schema-checked types, CI | ✅ |
 | **0.2** Conversations | Threads, streaming answers, command output, interrupting turns | ✅ |
-| **0.3** Approvals | Approval dialog for commands and file changes, diff view, token usage and rate limits | ⏳ |
+| **0.3** Approvals | Approval cards for commands and file changes ✅, diff view ✅, access levels ✅, token usage and rate limits | 🚧 |
 | **0.4** Threads | Resume, delete, rename and archive threads; sign-in inside the app | 🚧 |
 | **0.5** Release | Signed macOS build, then Linux and Windows | ⏳ |
 

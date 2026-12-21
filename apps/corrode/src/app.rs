@@ -8,10 +8,12 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use corrode_ghost::{Animator, Scene};
-use corrode_protocol::{CommandStatus, Thread};
+use corrode_protocol::{
+    ApprovalDecision, CommandStatus, FileUpdateChange, PatchChangeKind, RequestId, Thread,
+};
 use corrode_session::{
-    Connection, Conversation, Entry, Event, Load, Session, ThreadState, TurnState, account_label,
-    account_short, codex_version,
+    Access, Approval, ApprovalKind, Connection, Conversation, Entry, Event, Load, Session,
+    ThreadState, TurnState, account_label, account_short, codex_version,
 };
 use eframe::egui::{self, Align, Id, Key, KeyboardShortcut, Layout, Modifiers, RichText};
 
@@ -46,6 +48,8 @@ pub struct CorrodeApp {
     flight: Option<(egui::Rect, f64)>,
     /// The chat waiting for "really delete?".
     confirm_delete: Option<Thread>,
+    /// "Give Codex full access?" is open.
+    confirm_full: bool,
 }
 
 /// What the ghost in the chat shows right now.
@@ -70,6 +74,10 @@ enum Action {
     Copy(String),
     /// Right-click → "Delete chat": ask first.
     AskDelete(Thread),
+    /// The user answered an approval card.
+    Answer(RequestId, ApprovalDecision),
+    /// A new access level from the chip. Full access asks first.
+    SetAccess(Access),
 }
 
 impl CorrodeApp {
@@ -90,6 +98,7 @@ impl CorrodeApp {
             welcome_ghost: None,
             flight: None,
             confirm_delete: None,
+            confirm_full: false,
         }
     }
 
@@ -111,6 +120,25 @@ impl CorrodeApp {
             Action::Stop => self.stop(),
             Action::Copy(text) => ctx.copy_text(text),
             Action::AskDelete(thread) => self.confirm_delete = Some(thread),
+            Action::Answer(id, decision) => self.answer(&id, decision),
+            Action::SetAccess(Access::Full) => self.confirm_full = true,
+            Action::SetAccess(access) => self.session.access = access,
+        }
+    }
+
+    /// Send the user's answer and take the card away.
+    fn answer(&mut self, id: &RequestId, decision: ApprovalDecision) {
+        let yes = matches!(
+            decision,
+            ApprovalDecision::Accept | ApprovalDecision::AcceptForSession
+        );
+        if let ThreadState::Ready(c) = &mut self.session.thread
+            && c.answer(id, yes).is_some()
+        {
+            self.backend.send(Command::Answer {
+                id: id.clone(),
+                decision,
+            });
         }
     }
 
@@ -133,6 +161,7 @@ impl CorrodeApp {
                 self.backend.send(Command::StartThread {
                     cwd,
                     model: self.model.clone(),
+                    access: self.session.access,
                     first_message: Some(text),
                 });
                 self.composer.clear();
@@ -142,6 +171,7 @@ impl CorrodeApp {
                     self.backend.send(Command::SendMessage {
                         thread_id: c.thread_id.clone(),
                         text,
+                        access: self.session.access,
                     });
                     self.composer.clear();
                 }
@@ -151,6 +181,18 @@ impl CorrodeApp {
     }
 
     fn stop(&mut self) {
+        // Codex is waiting on a question: "cancel" says no and stops the
+        // turn in one go.
+        let waiting: Vec<RequestId> = match &self.session.thread {
+            ThreadState::Ready(c) => c.approvals.iter().map(|a| a.id.clone()).collect(),
+            _ => Vec::new(),
+        };
+        if !waiting.is_empty() {
+            for id in waiting {
+                self.answer(&id, ApprovalDecision::Cancel);
+            }
+            return;
+        }
         if let ThreadState::Ready(c) = &self.session.thread
             && let TurnState::Running(turn_id) = &c.turn
         {
@@ -158,6 +200,68 @@ impl CorrodeApp {
                 thread_id: c.thread_id.clone(),
                 turn_id: turn_id.clone(),
             });
+        }
+    }
+
+    /// "Give Codex full access?" over a dimmed window, until answered.
+    fn confirm_full_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_full {
+            return;
+        }
+        let mut answer = None;
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::same(20));
+        let response = egui::Modal::new(Id::unique("confirm-full"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Warning, theme::DANGER);
+                    ui.label(
+                        RichText::new("Give Codex full access?")
+                            .size(18.0)
+                            .color(theme::TEXT),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Codex can then run any command and change or delete any file on \
+                         this Mac, also outside the project, and it will never ask first.",
+                    )
+                    .color(theme::WEAK),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Only for projects you trust. It applies to this chat only.")
+                        .color(theme::WEAK),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let allow = egui::Button::new(
+                        RichText::new("Allow full access").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(190, 62, 52))
+                    .corner_radius(9);
+                    if ui.add(allow).clicked() {
+                        answer = Some(true);
+                    }
+                    if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if response.should_close() {
+            answer = Some(false);
+        }
+        if let Some(yes) = answer {
+            if yes {
+                self.session.access = Access::Full;
+            }
+            self.confirm_full = false;
         }
     }
 
@@ -329,8 +433,19 @@ impl eframe::App for CorrodeApp {
 
         let mut actions = Vec::new();
         // Esc stops Codex, unless it's closing the delete dialog.
-        if ui.input(|i| i.key_pressed(Key::Escape)) && self.confirm_delete.is_none() {
+        let dialog_open = self.confirm_delete.is_some() || self.confirm_full;
+        if ui.input(|i| i.key_pressed(Key::Escape)) && !dialog_open {
             actions.push(Action::Stop);
+        }
+        // ⌘⏎ says yes to the question Codex is waiting on, as in the Codex app.
+        if !dialog_open
+            && let Some(first) = self
+                .session
+                .conversation()
+                .and_then(|c| c.approvals.first())
+            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
+        {
+            actions.push(Action::Answer(first.id.clone(), ApprovalDecision::Accept));
         }
 
         egui::Panel::left("sidebar")
@@ -432,6 +547,7 @@ impl eframe::App for CorrodeApp {
         }
 
         self.confirm_delete_dialog(ui.ctx());
+        self.confirm_full_dialog(ui.ctx());
 
         let ctx = ui.ctx().clone();
         for action in actions {
@@ -879,7 +995,11 @@ fn turn_ui(
         .iter()
         .enumerate()
         .filter(|(i, e)| {
-            Some(*i) != answer && matches!(e, Entry::Agent { .. } | Entry::Command { .. })
+            Some(*i) != answer
+                && matches!(
+                    e,
+                    Entry::Agent { .. } | Entry::Command { .. } | Entry::FileChange { .. }
+                )
         })
         .map(|(_, e)| e)
         .collect();
@@ -887,6 +1007,10 @@ fn turn_ui(
     if running {
         for e in &work {
             work_ui(ui, e);
+        }
+        // Questions Codex waits on, right where the work stopped.
+        for approval in &c.approvals {
+            approval_card(ui, approval, group.rest, actions);
         }
     } else if !work.is_empty() || matches!(duration, Some(Some(_))) {
         let id = Id::unique(("work", thread_id, index));
@@ -1049,6 +1173,8 @@ fn ghost_label(scene: Scene, c: &Conversation, turn: &[Entry]) -> String {
         Scene::LaptopIn => "Wrapping up…".into(),
         Scene::Done => "Done".into(),
         Scene::Failed => "That didn't work".into(),
+        Scene::Asking => "Waiting for your answer".into(),
+        Scene::Declined => "Declined".into(),
         Scene::Idle | Scene::Walking | Scene::Sleeping => String::new(),
     }
 }
@@ -1138,8 +1264,281 @@ fn work_ui(ui: &mut egui::Ui, entry: &Entry) {
             });
             ui.add_space(4.0);
         }
+        Entry::FileChange {
+            item_id, changes, ..
+        } => {
+            for (n, change) in changes.iter().enumerate() {
+                file_change_ui(ui, (item_id, n), change, false);
+            }
+        }
         _ => {}
     }
+}
+
+/// One changed file: a row with its name and +/- counts that folds out to
+/// the diff. `open` folds it out from the start.
+fn file_change_ui(ui: &mut egui::Ui, key: (&str, usize), change: &FileUpdateChange, open: bool) {
+    let id = Id::unique(("file", key.0, key.1));
+    if open
+        && !widgets::is_open(ui, id)
+        && ui.data(|d| d.get_temp::<bool>(id.with("init")).is_none())
+    {
+        ui.data_mut(|d| d.insert_temp(id.with("init"), true));
+        widgets::toggle_open(ui, id);
+    }
+    let lines = diff_lines(change);
+    let added = lines.iter().filter(|(k, _)| *k == DiffLine::Added).count();
+    let removed = lines
+        .iter()
+        .filter(|(k, _)| *k == DiffLine::Removed)
+        .count();
+    let what = match &change.kind {
+        PatchChangeKind::Add => "new",
+        PatchChangeKind::Delete => "deleted",
+        PatchChangeKind::Update { move_path: Some(_) } => "moved",
+        PatchChangeKind::Update { move_path: None } => "",
+    };
+    let openness = widgets::openness(ui, id);
+    let row = widgets::boxed_row(
+        ui,
+        34.0,
+        BoxStyle::CARD,
+        widgets::is_open(ui, id),
+        true,
+        |ui| {
+            widgets::chevron(ui, openness, theme::WEAK);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("\u{2212}{removed}"))
+                        .small()
+                        .color(theme::DANGER),
+                );
+                ui.label(
+                    RichText::new(format!("+{added}"))
+                        .small()
+                        .color(theme::GREEN),
+                );
+                if !what.is_empty() {
+                    ui.label(RichText::new(what).small().color(theme::WEAK));
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(short_path(&change.path))
+                            .monospace()
+                            .color(theme::TEXT),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+    );
+    if row.on_hover_text(&change.path).clicked() {
+        widgets::toggle_open(ui, id);
+    }
+    widgets::fold_out(ui, id, |ui| diff_view(ui, id, &lines));
+    ui.add_space(4.0);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffLine {
+    Added,
+    Removed,
+    /// `@@ -1,3 +1,4 @@` and file headers.
+    Header,
+    Context,
+}
+
+/// The lines of a change, each with its kind. A new file may come as its
+/// plain content: then every line is added.
+fn diff_lines(change: &FileUpdateChange) -> Vec<(DiffLine, &str)> {
+    let is_unified = change
+        .diff
+        .lines()
+        .any(|l| l.starts_with("@@") || l.starts_with("+++") || l.starts_with("---"));
+    change
+        .diff
+        .lines()
+        .map(|line| {
+            if !is_unified {
+                let kind = match change.kind {
+                    PatchChangeKind::Add => DiffLine::Added,
+                    PatchChangeKind::Delete => DiffLine::Removed,
+                    PatchChangeKind::Update { .. } => DiffLine::Context,
+                };
+                return (kind, line);
+            }
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                (DiffLine::Header, line)
+            } else if let Some(rest) = line.strip_prefix('+') {
+                (DiffLine::Added, rest)
+            } else if let Some(rest) = line.strip_prefix('-') {
+                (DiffLine::Removed, rest)
+            } else {
+                (DiffLine::Context, line.strip_prefix(' ').unwrap_or(line))
+            }
+        })
+        .collect()
+}
+
+/// The diff, one row per line with a green or red tint. Only the rows in
+/// view are drawn, so long diffs stay fast.
+fn diff_view(ui: &mut egui::Ui, id: Id, lines: &[(DiffLine, &str)]) {
+    if lines.is_empty() {
+        ui.label(RichText::new("  (no changes to show)").color(theme::WEAK));
+        return;
+    }
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 3.0;
+    egui::Frame::new()
+        .fill(theme::CODE_BG)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(0, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("diff"))
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, lines.len(), |ui, range| {
+                    for (kind, text) in &lines[range] {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), row_h),
+                            egui::Sense::hover(),
+                        );
+                        let (sign, color, tint) = match kind {
+                            DiffLine::Added => ("+", theme::GREEN, Some(theme::GREEN)),
+                            DiffLine::Removed => ("\u{2212}", theme::DANGER, Some(theme::DANGER)),
+                            DiffLine::Header => ("", theme::WEAK, None),
+                            DiffLine::Context => ("", theme::TEXT, None),
+                        };
+                        if let Some(tint) = tint {
+                            ui.painter()
+                                .rect_filled(rect, 0.0, tint.gamma_multiply(0.12));
+                        }
+                        let y = rect.center().y;
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 10.0, y),
+                            egui::Align2::LEFT_CENTER,
+                            sign,
+                            font.clone(),
+                            color,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 26.0, y),
+                            egui::Align2::LEFT_CENTER,
+                            text,
+                            font.clone(),
+                            if *kind == DiffLine::Context {
+                                theme::TEXT
+                            } else {
+                                color
+                            },
+                        );
+                    }
+                });
+        });
+}
+
+/// Codex waits for a yes: what it wants to do, and three answers.
+fn approval_card(
+    ui: &mut egui::Ui,
+    approval: &Approval,
+    turn: &[Entry],
+    actions: &mut Vec<Action>,
+) {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.55)))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = match &approval.kind {
+                ApprovalKind::Command { .. } => "Codex wants to run a command".to_string(),
+                ApprovalKind::Files => {
+                    let n = turn
+                        .iter()
+                        .find_map(|e| match e {
+                            Entry::FileChange {
+                                item_id, changes, ..
+                            } if *item_id == approval.item_id => Some(changes.len()),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    match n {
+                        1 => "Codex wants to change a file".to_string(),
+                        0 => "Codex wants to change files".to_string(),
+                        n => format!("Codex wants to change {n} files"),
+                    }
+                }
+            };
+            ui.label(RichText::new(title).color(theme::TEXT).strong());
+            if let Some(reason) = approval.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                ui.label(RichText::new(reason).color(theme::WEAK));
+            }
+            ui.add_space(6.0);
+            match &approval.kind {
+                ApprovalKind::Command { command, cwd } => {
+                    markdown::code_block(ui, "command", &display_command(command));
+                    if let Some(cwd) = cwd {
+                        ui.label(
+                            RichText::new(format!("in {}", short_path(cwd)))
+                                .small()
+                                .color(theme::WEAK),
+                        );
+                    }
+                }
+                ApprovalKind::Files => {
+                    let changes = turn.iter().find_map(|e| match e {
+                        Entry::FileChange {
+                            item_id, changes, ..
+                        } if *item_id == approval.item_id => Some(changes),
+                        _ => None,
+                    });
+                    for (n, change) in changes.into_iter().flatten().enumerate() {
+                        // Unfolded right away: you should see what you approve.
+                        file_change_ui(ui, (&approval.item_id, n), change, true);
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let allow = egui::Button::new(
+                    RichText::new("Allow  \u{2318}\u{23CE}").color(theme::ON_ACCENT),
+                )
+                .fill(theme::ACCENT)
+                .corner_radius(9);
+                if ui
+                    .add(allow)
+                    .on_hover_text("Allow once (Command+Return)")
+                    .clicked()
+                {
+                    actions.push(Action::Answer(
+                        approval.id.clone(),
+                        ApprovalDecision::Accept,
+                    ));
+                }
+                if widgets::chip(ui, RichText::new("Allow for this chat"), true)
+                    .on_hover_text("Don't ask again for the same kind of thing in this chat")
+                    .clicked()
+                {
+                    actions.push(Action::Answer(
+                        approval.id.clone(),
+                        ApprovalDecision::AcceptForSession,
+                    ));
+                }
+                if widgets::chip(ui, RichText::new("Decline"), true)
+                    .on_hover_text("Codex goes on without it. Esc declines and stops.")
+                    .clicked()
+                {
+                    actions.push(Action::Answer(
+                        approval.id.clone(),
+                        ApprovalDecision::Decline,
+                    ));
+                }
+            });
+        });
+    ui.add_space(8.0);
 }
 
 fn composer(
@@ -1193,15 +1592,7 @@ fn composer(
                 if chip.clicked() && draft {
                     actions.push(Action::ChooseFolder);
                 }
-                widgets::icon_chip(
-                    ui,
-                    Icon::Lock,
-                    RichText::new("Read-only").small().color(theme::WEAK),
-                    false,
-                )
-                .on_hover_text(
-                    "Codex can read this folder but not change it. Approvals come next.",
-                );
+                access_chip(ui, session.access, connected, actions);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_send = connected && !busy && !text.trim().is_empty();
@@ -1234,6 +1625,54 @@ fn composer(
                 });
             });
         });
+}
+
+/// The access level of this chat. A click opens a small menu; full access
+/// is shown in red, so it is never on by accident.
+fn access_chip(ui: &mut egui::Ui, access: Access, enabled: bool, actions: &mut Vec<Action>) {
+    let icon = access_icon(access);
+    let color = if access == Access::Full {
+        theme::DANGER
+    } else {
+        theme::WEAK
+    };
+    let chip = widgets::icon_chip(
+        ui,
+        icon,
+        RichText::new(access.label()).small().color(color),
+        enabled,
+    )
+    .on_hover_text(access.description());
+    egui::Popup::menu(&chip)
+        .frame(widgets::menu_frame())
+        .show(|ui| {
+            for a in Access::ALL {
+                let color = if a == Access::Full {
+                    theme::DANGER
+                } else {
+                    theme::TEXT
+                };
+                let item = widgets::menu_item(ui, access_icon(a), a.label(), color)
+                    .on_hover_text(a.description());
+                if a == access {
+                    icons::selected_bar(ui.painter(), item.rect, theme::ACCENT);
+                }
+                if item.clicked() {
+                    if a != access {
+                        actions.push(Action::SetAccess(a));
+                    }
+                    ui.close();
+                }
+            }
+        });
+}
+
+fn access_icon(access: Access) -> Icon {
+    match access {
+        Access::ReadOnly => Icon::Lock,
+        Access::Workspace => Icon::Folder,
+        Access::Full => Icon::Warning,
+    }
 }
 
 fn model_picker(ui: &mut egui::Ui, session: &Session, model: &mut Option<String>) {

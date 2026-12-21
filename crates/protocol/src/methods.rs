@@ -3,6 +3,7 @@
 
 use crate::{Notification, Request};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 // ---------------------------------------------------------------------------
 // initialize  (schemas/v1/InitializeParams.json, InitializeResponse.json)
@@ -202,6 +203,37 @@ pub struct ThreadStartResponse {
     /// The model this thread uses.
     pub model: String,
     pub cwd: String,
+    /// What the thread may do on its own. `None` if the server leaves it out.
+    #[serde(default)]
+    pub sandbox: Option<SandboxPolicy>,
+    /// When it asks first. Kept loose: besides the simple strings, the
+    /// schema has a detailed object form Corrode doesn't use.
+    #[serde(default)]
+    pub approval_policy: Option<Value>,
+}
+
+/// The sandbox in detail, as `turn/start` takes it and `thread/start`
+/// reports it (schema: `SandboxPolicy`, tagged by `"type"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SandboxPolicy {
+    /// Read anything, change nothing.
+    #[serde(rename_all = "camelCase")]
+    ReadOnly {
+        #[serde(default)]
+        network_access: bool,
+    },
+    /// Change files inside the project folder.
+    #[serde(rename_all = "camelCase")]
+    WorkspaceWrite {
+        #[serde(default)]
+        network_access: bool,
+    },
+    /// No sandbox at all.
+    DangerFullAccess,
+    /// Kinds Corrode doesn't offer (e.g. an external sandbox).
+    #[serde(other)]
+    Other,
 }
 
 /// A conversation. Only the fields Corrode shows; the schema has more.
@@ -316,11 +348,17 @@ impl Request for TurnStart {
     type Response = TurnStartResponse;
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
     pub thread_id: String,
     pub input: Vec<UserInput>,
+    /// Changes when Codex asks, for this turn and the ones after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<ApprovalPolicy>,
+    /// Changes the sandbox, for this turn and the ones after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicy>,
 }
 
 /// One piece of what the user sends. Only text for now.
@@ -596,6 +634,40 @@ mod tests {
             let v = serde_json::to_value(p).unwrap();
             assert!(approval.contains(&v), "{v} not in schema");
         }
+        // The sandbox kinds we send in `turn/start`.
+        let t = schema(&crate::test_schema::text("v2/TurnStartParams.json"));
+        let kinds: Vec<Value> = t["definitions"]["SandboxPolicy"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["properties"]["type"]["enum"][0].clone())
+            .collect();
+        for p in [
+            SandboxPolicy::ReadOnly {
+                network_access: false,
+            },
+            SandboxPolicy::WorkspaceWrite {
+                network_access: false,
+            },
+            SandboxPolicy::DangerFullAccess,
+        ] {
+            let v = serde_json::to_value(&p).unwrap();
+            assert!(kinds.contains(&v["type"]), "{v} not in schema");
+            if let Some(field) = v.as_object().unwrap().keys().find(|k| *k != "type") {
+                let kind = t["definitions"]["SandboxPolicy"]["oneOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|k| k["properties"]["type"]["enum"][0] == v["type"])
+                    .unwrap();
+                assert!(
+                    kind["properties"].get(field).is_some(),
+                    "{field} not in schema"
+                );
+            }
+        }
+        let p = &t["properties"];
+        assert!(p.get("approvalPolicy").is_some() && p.get("sandboxPolicy").is_some());
     }
 
     #[test]
@@ -613,10 +685,29 @@ mod tests {
         let p = TurnStartParams {
             thread_id: "t".into(),
             input: vec![UserInput::Text { text: "hi".into() }],
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_value(&p).unwrap(),
             json!({"threadId": "t", "input": [{"type": "text", "text": "hi"}]})
+        );
+        // With a sandbox: tagged by "type", fields in camelCase.
+        let p = TurnStartParams {
+            approval_policy: Some(ApprovalPolicy::OnRequest),
+            sandbox_policy: Some(SandboxPolicy::WorkspaceWrite {
+                network_access: false,
+            }),
+            ..p
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["approvalPolicy"], "on-request");
+        assert_eq!(
+            v["sandboxPolicy"],
+            json!({"type": "workspaceWrite", "networkAccess": false})
+        );
+        assert_eq!(
+            serde_json::to_value(SandboxPolicy::DangerFullAccess).unwrap(),
+            json!({"type": "dangerFullAccess"})
         );
     }
 

@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use corrode_protocol::{
-    CommandStatus, ServerNotification, ThreadItem, Turn, TurnStatus, UserInput,
+    CommandStatus, FileUpdateChange, RequestId, ServerNotification, ThreadItem, Turn, TurnStatus,
+    UserInput,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +20,33 @@ pub struct Conversation {
     pub turn_started_at: Option<Instant>,
     /// A passing status such as "Reconnecting... 2/5". Not kept in the history.
     pub status_line: Option<String>,
+    /// Questions Codex waits on, oldest first.
+    pub approvals: Vec<Approval>,
+    /// When the user last said no, for the ghost's head shake.
+    pub declined_at: Option<Instant>,
+}
+
+/// Codex asks before it goes on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Approval {
+    /// The id of the server's request; our answer goes back with it.
+    pub id: RequestId,
+    /// The command or file change it is about.
+    pub item_id: String,
+    pub reason: Option<String>,
+    pub kind: ApprovalKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApprovalKind {
+    /// Run a command. `cwd` is where.
+    Command {
+        command: String,
+        cwd: Option<String>,
+    },
+    /// Change files. The changes themselves are in the matching
+    /// [`Entry::FileChange`].
+    Files,
 }
 
 /// Is Codex working?
@@ -46,6 +74,12 @@ pub enum Entry {
         status: CommandStatus,
         exit_code: Option<i32>,
     },
+    /// Files Codex changes, each with its diff.
+    FileChange {
+        item_id: String,
+        changes: Vec<FileUpdateChange>,
+        status: CommandStatus,
+    },
     /// Something Corrode wants to tell the user (stopped, declined, error).
     Notice {
         text: String,
@@ -68,6 +102,8 @@ impl Conversation {
             turn: TurnState::Idle,
             turn_started_at: None,
             status_line: None,
+            approvals: Vec::new(),
+            declined_at: None,
         }
     }
 
@@ -105,6 +141,15 @@ impl Conversation {
                         output: aggregated_output.clone().unwrap_or_default(),
                         status: *status,
                         exit_code: *exit_code,
+                    }),
+                    ThreadItem::FileChange {
+                        id,
+                        changes,
+                        status,
+                    } => c.entries.push(Entry::FileChange {
+                        item_id: id.clone(),
+                        changes: changes.clone(),
+                        status: status.unwrap_or(CommandStatus::Completed),
                     }),
                     _ => {}
                 }
@@ -209,6 +254,8 @@ impl Conversation {
                 self.turn = TurnState::Idle;
                 self.turn_started_at = None;
                 self.status_line = None;
+                // Nothing is waiting on an answer once the turn is over.
+                self.approvals.clear();
             }
             ServerNotification::ItemStarted(n) => match n.item {
                 ThreadItem::AgentMessage { id, text } => {
@@ -217,6 +264,11 @@ impl Conversation {
                 ThreadItem::CommandExecution { id, command, .. } => {
                     self.command(&id, &command);
                 }
+                ThreadItem::FileChange {
+                    id,
+                    changes,
+                    status,
+                } => self.file_change(id, changes, status),
                 // We show the user's own message as soon as they send it.
                 _ => {}
             },
@@ -245,6 +297,11 @@ impl Conversation {
                         }
                     }
                 }
+                ThreadItem::FileChange {
+                    id,
+                    changes,
+                    status,
+                } => self.file_change(id, changes, status),
                 _ => {}
             },
             ServerNotification::AgentMessageDelta(d) => {
@@ -267,7 +324,51 @@ impl Conversation {
                     self.notice(text, true);
                 }
             }
+            ServerNotification::ServerRequestResolved(r) => {
+                self.approvals.retain(|a| a.id != r.request_id);
+            }
             ServerNotification::Other(_) => {}
+        }
+    }
+
+    /// The user answered an approval. Returns it, so the caller can send
+    /// the answer; `None` if it was already settled.
+    pub fn answer(&mut self, id: &RequestId, yes: bool) -> Option<Approval> {
+        let pos = self.approvals.iter().position(|a| &a.id == id)?;
+        if !yes {
+            self.declined_at = Some(Instant::now());
+        }
+        Some(self.approvals.remove(pos))
+    }
+
+    /// Add or update the file-change entry with this id.
+    fn file_change(
+        &mut self,
+        item_id: String,
+        changes: Vec<FileUpdateChange>,
+        status: Option<CommandStatus>,
+    ) {
+        let status = status.unwrap_or(CommandStatus::InProgress);
+        let existing = self.entries.iter_mut().find_map(|e| match e {
+            Entry::FileChange {
+                item_id: id,
+                changes: c,
+                status: s,
+            } if *id == item_id => Some((c, s)),
+            _ => None,
+        });
+        match existing {
+            Some((c, s)) => {
+                if !changes.is_empty() {
+                    *c = changes;
+                }
+                *s = status;
+            }
+            None => self.entries.push(Entry::FileChange {
+                item_id,
+                changes,
+                status,
+            }),
         }
     }
 
@@ -515,5 +616,62 @@ mod tests {
             Entry::Notice { is_error: true, .. }
         ));
         assert!(!c.is_busy());
+    }
+
+    fn approval(id: i64) -> Approval {
+        Approval {
+            id: RequestId::Integer(id),
+            item_id: format!("i{id}"),
+            reason: None,
+            kind: ApprovalKind::Files,
+        }
+    }
+
+    #[test]
+    fn approvals_are_answered_resolved_and_cleared() {
+        let mut c = conv();
+        c.send_message("go".into());
+        c.apply(n("turn/started", turn("inProgress")));
+        c.approvals.push(approval(1));
+        c.approvals.push(approval(2));
+        c.approvals.push(approval(3));
+        // Answering takes it out; a second answer finds nothing.
+        assert!(c.answer(&RequestId::Integer(1), true).is_some());
+        assert!(c.answer(&RequestId::Integer(1), true).is_none());
+        assert!(c.declined_at.is_none());
+        // Settled by the server (e.g. the turn was stopped).
+        c.apply(n(
+            "serverRequest/resolved",
+            json!({"threadId": "t", "requestId": 2}),
+        ));
+        assert_eq!(c.approvals, vec![approval(3)]);
+        // A "no" is remembered for the ghost.
+        assert!(c.answer(&RequestId::Integer(3), false).is_some());
+        assert!(c.declined_at.is_some());
+        // The end of the turn clears whatever is left.
+        c.approvals.push(approval(4));
+        c.apply(n("turn/completed", turn("completed")));
+        assert!(c.approvals.is_empty());
+    }
+
+    #[test]
+    fn file_changes_become_entries() {
+        let mut c = conv();
+        let item = |status: &str| {
+            json!({"threadId": "t", "turnId": "r", "item": {
+                "type": "fileChange", "id": "f", "status": status,
+                "changes": [{"path": "/p/a.txt", "kind": {"type": "add"}, "diff": "hi\n"}]}})
+        };
+        c.apply(n("item/started", item("inProgress")));
+        c.apply(n("item/completed", item("completed")));
+        assert_eq!(c.entries.len(), 1);
+        let Entry::FileChange {
+            changes, status, ..
+        } = &c.entries[0]
+        else {
+            panic!("not a file change");
+        };
+        assert_eq!(changes[0].path, "/p/a.txt");
+        assert_eq!(*status, CommandStatus::Completed);
     }
 }

@@ -7,7 +7,7 @@
 //! classic sprites); the app still redraws smoothly, only the pixel picture
 //! changes in steps.
 
-use crate::sprites::{self, Eyes, Px};
+use crate::sprites::{self, Eyes, Px, SIGN};
 use crate::{STAGE_H, STAGE_W};
 
 /// Where the ghost stands when it doesn't move.
@@ -25,6 +25,7 @@ pub const LAPTOP_OUT_TIME: f32 = 0.6;
 pub const LAPTOP_IN_TIME: f32 = 0.6;
 pub const DONE_TIME: f32 = 1.0;
 pub const FAILED_TIME: f32 = 1.0;
+pub const DECLINED_TIME: f32 = 0.8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scene {
@@ -50,6 +51,10 @@ pub enum Scene {
     Done,
     /// A shake with a red "!". Once.
     Failed,
+    /// Holds up a sign with a "?": Codex waits for the user's answer. Loops.
+    Asking,
+    /// Shakes its head, looking left and right: the user said no. Once.
+    Declined,
 }
 
 impl Scene {
@@ -61,6 +66,7 @@ impl Scene {
             Scene::LaptopIn => Some(LAPTOP_IN_TIME),
             Scene::Done => Some(DONE_TIME),
             Scene::Failed => Some(FAILED_TIME),
+            Scene::Declined => Some(DECLINED_TIME),
             _ => None,
         }
     }
@@ -310,6 +316,37 @@ pub fn render(scene: Scene, t: f32) -> Vec<Px> {
             // A red "!" above its head.
             c.sprite(&["rr", "rr", "..", "rr"], 5, 0, false);
         }
+        Scene::Asking => {
+            // Holds up a sign and waits; sign and ghost bob together.
+            let bob = if frame(t, 1.4) % 2 == 1 { -1 } else { 0 };
+            let eyes = if blinking(t, 3.2, 0.6) {
+                Eyes::Closed
+            } else {
+                Eyes::UpRight
+            };
+            c.ghost(eyes, false, 0, bob);
+            c.sprite(&SIGN, 11, 1 + bob, false);
+            for y in 8..11 {
+                c.put(14, y + bob, 'n');
+            }
+        }
+        Scene::Declined => {
+            // "No": a few quick looks left and right.
+            let looks = [
+                Eyes::Left,
+                Eyes::Right,
+                Eyes::Left,
+                Eyes::Right,
+                Eyes::Right,
+            ];
+            let n = frame(t, 7.0) as usize;
+            let eyes = looks.get(n).copied().unwrap_or(Eyes::Right);
+            let dx = match eyes {
+                Eyes::Left if n < 4 => -1,
+                _ => 0,
+            };
+            c.ghost(eyes, false, dx, 0);
+        }
     }
     c.px
 }
@@ -319,7 +356,7 @@ mod tests {
     use super::*;
     use crate::sprites::{BODY, EYES_AT, GHOST};
 
-    const ALL: [Scene; 11] = [
+    const ALL: [Scene; 13] = [
         Scene::Idle,
         Scene::Sleeping,
         Scene::Walking,
@@ -331,6 +368,8 @@ mod tests {
         Scene::LaptopIn,
         Scene::Done,
         Scene::Failed,
+        Scene::Asking,
+        Scene::Declined,
     ];
 
     fn is_eye(col: i32, row: i32) -> bool {

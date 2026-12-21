@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Turn, TurnError, UserInput};
+use crate::{RequestId, Turn, TurnError, UserInput};
 
 // ---------------------------------------------------------------------------
 // Notifications  (schemas/ServerNotification.json, v2/*Notification.json)
@@ -25,6 +25,9 @@ pub enum ServerNotification {
     /// A piece of a command's output (`item/commandExecution/outputDelta`).
     CommandOutputDelta(DeltaNotification),
     Error(ErrorNotification),
+    /// A request the server sent us is settled without our answer, e.g.
+    /// because the turn was stopped (`serverRequest/resolved`).
+    ServerRequestResolved(RequestResolvedNotification),
     /// A method Corrode doesn't handle (yet).
     Other(String),
 }
@@ -45,6 +48,9 @@ impl ServerNotification {
                 Self::CommandOutputDelta(serde_json::from_value(params)?)
             }
             "error" => Self::Error(serde_json::from_value(params)?),
+            "serverRequest/resolved" => {
+                Self::ServerRequestResolved(serde_json::from_value(params)?)
+            }
             other => Self::Other(other.to_string()),
         })
     }
@@ -56,6 +62,7 @@ impl ServerNotification {
             Self::ItemStarted(n) | Self::ItemCompleted(n) => Some(&n.thread_id),
             Self::AgentMessageDelta(n) | Self::CommandOutputDelta(n) => Some(&n.thread_id),
             Self::Error(n) => Some(&n.thread_id),
+            Self::ServerRequestResolved(n) => Some(&n.thread_id),
             Self::Other(_) => None,
         }
     }
@@ -98,6 +105,14 @@ pub struct ErrorNotification {
     pub will_retry: bool,
 }
 
+/// `serverRequest/resolved`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestResolvedNotification {
+    pub thread_id: String,
+    pub request_id: RequestId,
+}
+
 /// One thing that happens in a turn (schema: `ThreadItem`, tagged by `"type"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -123,9 +138,13 @@ pub enum ThreadItem {
         #[serde(default)]
         exit_code: Option<i32>,
     },
-    /// Files Codex changes. Details come in milestone 3.
+    /// Files Codex changes, each with its diff.
     FileChange {
         id: String,
+        #[serde(default)]
+        changes: Vec<FileUpdateChange>,
+        #[serde(default)]
+        status: Option<CommandStatus>,
     },
     Reasoning {
         id: String,
@@ -135,6 +154,30 @@ pub enum ThreadItem {
     Other,
 }
 
+/// One file in a `fileChange` item (schema: `FileUpdateChange`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileUpdateChange {
+    pub path: String,
+    pub kind: PatchChangeKind,
+    /// A unified diff; for a new file, its content.
+    pub diff: String,
+}
+
+/// What happens to the file (schema: `PatchChangeKind`, tagged by `"type"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PatchChangeKind {
+    Add,
+    Delete,
+    Update {
+        /// Set when the file is also renamed. The schema spells it this way.
+        #[serde(default)]
+        move_path: Option<String>,
+    },
+}
+
+/// Status of a command, and of a file change (the schema's
+/// `PatchApplyStatus` has the same values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CommandStatus {
@@ -184,6 +227,9 @@ pub struct CommandApprovalParams {
     pub item_id: String,
     #[serde(default)]
     pub command: Option<String>,
+    /// The folder the command runs in.
+    #[serde(default)]
+    pub cwd: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -252,6 +298,7 @@ mod tests {
             "item/agentMessage/delta",
             "item/commandExecution/outputDelta",
             "error",
+            "serverRequest/resolved",
         ] {
             assert!(n.iter().any(|x| x == m), "{m} missing in schema");
         }
@@ -391,5 +438,80 @@ mod tests {
             serde_json::to_value(&r).unwrap(),
             json!({"decision": "decline"})
         );
+    }
+
+    #[test]
+    fn file_change_decisions_exist_in_schema() {
+        if !crate::test_schema::available() {
+            return;
+        }
+        let s = schema(&crate::test_schema::text(
+            "FileChangeRequestApprovalResponse.json",
+        ));
+        let decisions = s["definitions"]["FileChangeApprovalDecision"].to_string();
+        for d in [
+            ApprovalDecision::Accept,
+            ApprovalDecision::AcceptForSession,
+            ApprovalDecision::Decline,
+            ApprovalDecision::Cancel,
+        ] {
+            let v = serde_json::to_value(d).unwrap().to_string();
+            assert!(decisions.contains(&v), "decision {v} missing");
+        }
+        // The fields of a changed file, and the kinds of change.
+        let s = schema(&crate::test_schema::text("v2/ItemStartedNotification.json"));
+        let change = &s["definitions"]["FileUpdateChange"]["properties"];
+        for f in ["path", "kind", "diff"] {
+            assert!(change.get(f).is_some(), "{f} missing");
+        }
+        let kinds = s["definitions"]["PatchChangeKind"].to_string();
+        for k in ["add", "delete", "update", "move_path"] {
+            assert!(kinds.contains(&format!("\"{k}\"")), "{k} missing");
+        }
+    }
+
+    #[test]
+    fn parses_a_file_change_with_its_diff() {
+        let n = ServerNotification::parse(
+            "item/completed",
+            Some(json!({"threadId": "t", "turnId": "r", "item": {
+            "type": "fileChange", "id": "f1", "status": "completed",
+            "changes": [
+                {"path": "/p/a.txt", "kind": {"type": "add"}, "diff": "hello\n"},
+                {"path": "/p/b.rs", "kind": {"type": "update", "move_path": null},
+                 "diff": "@@ -1 +1 @@\n-old\n+new\n"}
+            ]}})),
+        )
+        .unwrap();
+        let ServerNotification::ItemCompleted(n) = n else {
+            panic!("not item/completed");
+        };
+        let ThreadItem::FileChange {
+            changes, status, ..
+        } = n.item
+        else {
+            panic!("not a file change");
+        };
+        assert_eq!(status, Some(CommandStatus::Completed));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].kind, PatchChangeKind::Add);
+        assert_eq!(changes[1].kind, PatchChangeKind::Update { move_path: None });
+    }
+
+    #[test]
+    fn parses_resolved_requests() {
+        let n = ServerNotification::parse(
+            "serverRequest/resolved",
+            Some(json!({"threadId": "t", "requestId": 7})),
+        )
+        .unwrap();
+        assert_eq!(n.thread_id(), Some("t"));
+        assert!(matches!(
+            n,
+            ServerNotification::ServerRequestResolved(RequestResolvedNotification {
+                request_id: RequestId::Integer(7),
+                ..
+            })
+        ));
     }
 }

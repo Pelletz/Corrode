@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
-    AccountRead, ApprovalDecision, ApprovalPolicy, ApprovalResponse, ClientInfo, GetAccountParams,
-    Model, ModelList, ModelListParams, SandboxMode, ServerNotification, ServerRequest,
+    AccountRead, ApprovalDecision, ApprovalResponse, ClientInfo, GetAccountParams, Model,
+    ModelList, ModelListParams, RequestId, SandboxMode, ServerNotification, ServerRequest,
     ThreadDelete, ThreadDeleteParams, ThreadList, ThreadListParams, ThreadResume,
     ThreadResumeParams, ThreadStart, ThreadStartParams, TurnInterrupt, TurnInterruptParams,
     TurnStart, TurnStartParams, UserInput,
 };
 use corrode_rpc::{AppServer, METHOD_NOT_FOUND, RpcError, ServerMessage};
-use corrode_session::Event;
+use corrode_session::{Access, Approval, ApprovalKind, Event};
 use eframe::egui;
 use tokio::sync::mpsc;
 
@@ -26,15 +26,24 @@ pub enum Command {
     StartThread {
         cwd: String,
         model: Option<String>,
+        access: Access,
         first_message: Option<String>,
     },
     /// Open an earlier conversation.
     Resume {
         thread_id: String,
     },
+    /// Send a message. `access` goes along, so a changed setting applies
+    /// from this turn on.
     SendMessage {
         thread_id: String,
         text: String,
+        access: Access,
+    },
+    /// The user's answer to an approval request.
+    Answer {
+        id: RequestId,
+        decision: ApprovalDecision,
     },
     Interrupt {
         thread_id: String,
@@ -164,15 +173,18 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
         Command::StartThread {
             cwd,
             model,
+            access,
             first_message,
         } => {
             let params = ThreadStartParams {
                 cwd: Some(cwd),
                 model,
-                // Until approvals exist in Corrode (milestone 3), Codex may
-                // only read the project. Anything more gets declined.
-                approval_policy: Some(ApprovalPolicy::OnRequest),
-                sandbox: Some(SandboxMode::ReadOnly),
+                approval_policy: Some(access.approval_policy()),
+                sandbox: Some(match access {
+                    Access::ReadOnly => SandboxMode::ReadOnly,
+                    Access::Workspace => SandboxMode::WorkspaceWrite,
+                    Access::Full => SandboxMode::DangerFullAccess,
+                }),
             };
             match client.request::<ThreadStart>(&params).await {
                 Ok(r) => {
@@ -183,7 +195,7 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
                         model: r.model,
                     });
                     if let Some(text) = first_message {
-                        send_message(&server, &ui, thread_id, text).await;
+                        send_message(&server, &ui, thread_id, text, access).await;
                     }
                     refresh_threads(&server, &ui).await;
                 }
@@ -191,13 +203,15 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
             }
         }
         Command::Resume { thread_id } => {
+            // The thread keeps the settings it had; the server tells us which.
             let params = ThreadResumeParams {
                 thread_id,
-                approval_policy: Some(ApprovalPolicy::OnRequest),
-                sandbox: Some(SandboxMode::ReadOnly),
+                approval_policy: None,
+                sandbox: None,
             };
             match client.request::<ThreadResume>(&params).await {
                 Ok(r) => ui.send(Event::ThreadResumed {
+                    access: Access::from_sandbox(r.sandbox.as_ref()),
                     thread: r.thread,
                     cwd: r.cwd,
                     model: r.model,
@@ -205,8 +219,17 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
                 Err(e) => ui.send(Event::ThreadFailed(e.to_string())),
             }
         }
-        Command::SendMessage { thread_id, text } => {
-            send_message(&server, &ui, thread_id, text).await;
+        Command::SendMessage {
+            thread_id,
+            text,
+            access,
+        } => {
+            send_message(&server, &ui, thread_id, text, access).await;
+        }
+        Command::Answer { id, decision } => {
+            if let Err(e) = client.respond(&id, &ApprovalResponse { decision }) {
+                eprintln!("corrode: could not answer the approval: {e}");
+            }
         }
         Command::Delete { thread_id } => {
             let params = ThreadDeleteParams {
@@ -235,10 +258,18 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
     }
 }
 
-async fn send_message(server: &AppServer, ui: &Ui, thread_id: String, text: String) {
+async fn send_message(
+    server: &AppServer,
+    ui: &Ui,
+    thread_id: String,
+    text: String,
+    access: Access,
+) {
     let params = TurnStartParams {
         thread_id: thread_id.clone(),
         input: vec![UserInput::Text { text }],
+        approval_policy: Some(access.approval_policy()),
+        sandbox_policy: Some(access.sandbox()),
     };
     match server.client().request::<TurnStart>(&params).await {
         Ok(r) => ui.send(Event::TurnStarted {
@@ -281,46 +312,51 @@ fn handle_server_message(server: &Arc<AppServer>, ui: &Ui, message: ServerMessag
             }
         }
         ServerMessage::Request { id, method, params } => {
-            let client = server.client();
-            let answer = match ServerRequest::parse(&method, params) {
-                // Approvals come in milestone 3. Until then: decline, and say so.
-                Ok(ServerRequest::CommandApproval(p)) => {
-                    let what = p.command.unwrap_or_else(|| "a command".into());
-                    ui.send(Event::Notice {
-                        thread_id: p.thread_id,
-                        text: format!(
-                            "Codex asked to run `{what}` with more rights. Corrode can't approve that yet, so it was declined."
-                        ),
-                    });
-                    client.respond(&id, &decline())
-                }
-                Ok(ServerRequest::FileChangeApproval(p)) => {
-                    ui.send(Event::Notice {
-                        thread_id: p.thread_id,
-                        text: "Codex asked to change files. Corrode can't approve that yet, so it was declined.".into(),
-                    });
-                    client.respond(&id, &decline())
-                }
-                Ok(ServerRequest::Other(_)) | Err(_) => client.respond_error(
-                    &id,
-                    METHOD_NOT_FOUND,
-                    &format!("Corrode doesn't support {method} yet"),
-                ),
+            // Approvals go to the window; the user answers there and the
+            // answer comes back as `Command::Answer`.
+            let approval = match ServerRequest::parse(&method, params) {
+                Ok(ServerRequest::CommandApproval(p)) => Some((
+                    p.thread_id,
+                    Approval {
+                        id: id.clone(),
+                        item_id: p.item_id,
+                        reason: p.reason,
+                        kind: ApprovalKind::Command {
+                            command: p.command.unwrap_or_default(),
+                            cwd: p.cwd,
+                        },
+                    },
+                )),
+                Ok(ServerRequest::FileChangeApproval(p)) => Some((
+                    p.thread_id,
+                    Approval {
+                        id: id.clone(),
+                        item_id: p.item_id,
+                        reason: p.reason,
+                        kind: ApprovalKind::Files,
+                    },
+                )),
+                Ok(ServerRequest::Other(_)) | Err(_) => None,
             };
-            if let Err(e) = answer {
-                eprintln!("corrode: could not answer {method}: {e}");
+            match approval {
+                Some((thread_id, approval)) => ui.send(Event::ApprovalRequested {
+                    thread_id,
+                    approval,
+                }),
+                None => {
+                    let answer = server.client().respond_error(
+                        &id,
+                        METHOD_NOT_FOUND,
+                        &format!("Corrode doesn't support {method} yet"),
+                    );
+                    if let Err(e) = answer {
+                        eprintln!("corrode: could not answer {method}: {e}");
+                    }
+                }
             }
         }
     }
 }
-
-fn decline() -> ApprovalResponse {
-    ApprovalResponse {
-        decision: ApprovalDecision::Decline,
-    }
-}
-
-/// `model/list` is paginated: keep asking with `nextCursor` until it's `None`.
 async fn all_models(server: &AppServer) -> Result<Vec<Model>, RpcError> {
     let mut models = Vec::new();
     let mut params = ModelListParams::default();

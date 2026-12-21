@@ -6,11 +6,76 @@
 
 mod conversation;
 
-pub use conversation::{Conversation, Entry, TurnState};
+pub use conversation::{Approval, ApprovalKind, Conversation, Entry, TurnState};
 
 use corrode_protocol::{
-    Account, GetAccountResponse, InitializeResponse, Model, ServerNotification, Thread,
+    Account, ApprovalPolicy, GetAccountResponse, InitializeResponse, Model, SandboxPolicy,
+    ServerNotification, Thread,
 };
+
+/// What Codex may do in a chat without asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Access {
+    /// Read the project, change nothing. Anything more needs a yes.
+    ReadOnly,
+    /// Change files in the project folder; ask for anything beyond it.
+    #[default]
+    Workspace,
+    /// Everything, everywhere, never asks.
+    Full,
+}
+
+impl Access {
+    pub const ALL: [Access; 3] = [Access::ReadOnly, Access::Workspace, Access::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Access::ReadOnly => "Read-only",
+            Access::Workspace => "Workspace",
+            Access::Full => "Full access",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Access::ReadOnly => "Reads the project. Asks before changing anything.",
+            Access::Workspace => "Changes files in the project. Asks for anything else.",
+            Access::Full => "Runs anything, anywhere, without asking.",
+        }
+    }
+
+    /// The sandbox for `turn/start`. No network in the first two, like the
+    /// Codex defaults.
+    pub fn sandbox(self) -> SandboxPolicy {
+        match self {
+            Access::ReadOnly => SandboxPolicy::ReadOnly {
+                network_access: false,
+            },
+            Access::Workspace => SandboxPolicy::WorkspaceWrite {
+                network_access: false,
+            },
+            Access::Full => SandboxPolicy::DangerFullAccess,
+        }
+    }
+
+    /// When Codex asks first.
+    pub fn approval_policy(self) -> ApprovalPolicy {
+        match self {
+            Access::ReadOnly | Access::Workspace => ApprovalPolicy::OnRequest,
+            Access::Full => ApprovalPolicy::Never,
+        }
+    }
+
+    /// Read back what the server says a thread uses.
+    pub fn from_sandbox(sandbox: Option<&SandboxPolicy>) -> Option<Access> {
+        match sandbox? {
+            SandboxPolicy::ReadOnly { .. } => Some(Access::ReadOnly),
+            SandboxPolicy::WorkspaceWrite { .. } => Some(Access::Workspace),
+            SandboxPolicy::DangerFullAccess => Some(Access::Full),
+            SandboxPolicy::Other => None,
+        }
+    }
+}
 
 /// Something that happened in the background.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +98,8 @@ pub enum Event {
         thread: Thread,
         cwd: String,
         model: String,
+        /// What the server says the thread may do, if it says.
+        access: Option<Access>,
     },
     ThreadFailed(String),
     /// The list of earlier conversations for the sidebar.
@@ -53,10 +120,15 @@ pub enum Event {
     },
     /// A notification from the app-server.
     Server(ServerNotification),
-    /// Something to show in the conversation, e.g. a declined approval.
+    /// Something to show in the conversation.
     Notice {
         thread_id: String,
         text: String,
+    },
+    /// Codex asks for a yes before it goes on.
+    ApprovalRequested {
+        thread_id: String,
+        approval: Approval,
     },
     /// The app-server went away.
     Disconnected,
@@ -119,6 +191,9 @@ pub struct Session {
     pub threads: Load<Vec<Thread>>,
     /// A problem with the conversation list to show in the sidebar.
     pub sidebar_error: Option<String>,
+    /// What Codex may do in the chat on screen. Sent with every message, so
+    /// a change applies from the next message on.
+    pub access: Access,
 }
 
 impl Session {
@@ -152,7 +227,13 @@ impl Session {
                 }
                 self.thread = ThreadState::Ready(c);
             }
-            Event::ThreadResumed { thread, cwd, model } => {
+            Event::ThreadResumed {
+                thread,
+                cwd,
+                model,
+                access,
+            } => {
+                self.access = access.unwrap_or_default();
                 self.thread = ThreadState::Ready(Conversation::from_history(
                     thread.id,
                     cwd,
@@ -199,13 +280,33 @@ impl Session {
                     c.notice(text, false);
                 }
             }
+            Event::ApprovalRequested {
+                thread_id,
+                approval,
+            } => {
+                if let Some(c) = self.conversation_mut(&thread_id) {
+                    c.approvals.push(approval);
+                }
+            }
             Event::Disconnected => self.connection = Connection::Disconnected,
         }
     }
 
     /// A fresh, empty chat, optionally already in a folder.
+    /// The chat on screen, if one is open.
+    pub fn conversation(&self) -> Option<&Conversation> {
+        match &self.thread {
+            ThreadState::Ready(c) => Some(c),
+            _ => None,
+        }
+    }
+
     pub fn new_chat(&mut self, cwd: Option<String>) {
         self.thread = ThreadState::Draft { cwd };
+        // Full access is a choice for one chat, never carried into the next.
+        if self.access == Access::Full {
+            self.access = Access::default();
+        }
     }
 
     /// The UI asks for a new thread in `cwd`, maybe with a first message.

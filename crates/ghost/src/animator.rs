@@ -36,6 +36,10 @@ pub enum Activity {
     Done,
     /// The turn failed.
     Failed,
+    /// Codex waits for the user to allow something.
+    Asking,
+    /// The user just said no.
+    Declined,
 }
 
 /// Where the animation is and since when.
@@ -107,7 +111,9 @@ impl Animator {
         let looping = self.scene.duration().is_none();
         let settled = now - self.seen_since >= STABLE;
         let dwelled = now - self.since >= min_dwell(self.scene);
-        if looping && (self.scene == Scene::Idle || (settled && dwelled)) {
+        // A question for the user, or their "no", shows at once.
+        let urgent = matches!(activity, Activity::Asking | Activity::Declined);
+        if looping && (self.scene == Scene::Idle || urgent || (settled && dwelled)) {
             self.react(activity, now);
         }
         (self.scene, (now - self.since).max(0.0) as f32)
@@ -165,6 +171,20 @@ impl Animator {
                 } else {
                     // The idea first, then take out the laptop.
                     self.play(Scene::Idea, None, now);
+                }
+            }
+            Activity::Asking => {
+                if laptop_out(here) {
+                    self.play(Scene::LaptopIn, Some(Scene::Asking), now);
+                } else if here != Scene::Asking {
+                    self.go(Scene::Asking, now);
+                }
+            }
+            Activity::Declined => {
+                if laptop_out(here) {
+                    self.play(Scene::LaptopIn, Some(Scene::Declined), now);
+                } else if here != Scene::Declined {
+                    self.play(Scene::Declined, None, now);
                 }
             }
             Activity::Done | Activity::Failed => {
@@ -305,5 +325,20 @@ mod tests {
     fn an_old_finished_chat_stays_calm() {
         let mut a = Animator::default();
         assert_eq!(run(&mut a, Activity::Done, 0.0, 2.0), vec![Scene::Idle]);
+    }
+
+    #[test]
+    fn a_question_shows_at_once_and_a_no_shakes_the_head() {
+        let mut a = Animator::default();
+        let t = typing(&mut a);
+        // Asking interrupts typing right away: laptop in, then the sign.
+        let seen = run(&mut a, Activity::Asking, t, 1.5);
+        assert_eq!(seen, vec![Scene::LaptopIn, Scene::Asking]);
+        // "No": a head shake, then back to whatever comes next.
+        let seen = run(&mut a, Activity::Declined, t + 1.5, 0.3);
+        assert_eq!(seen, vec![Scene::Declined]);
+        let seen = run(&mut a, Activity::Thinking, t + 1.8, 1.5);
+        assert_eq!(seen.first(), Some(&Scene::Declined));
+        assert_eq!(seen.last(), Some(&Scene::Thinking));
     }
 }

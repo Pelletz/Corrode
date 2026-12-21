@@ -153,18 +153,28 @@ pub fn activity(c: &Conversation) -> Activity {
         .rposition(|e| matches!(e, Entry::User(_)))
         .unwrap_or(0);
     let turn = &c.entries[start..];
+    if !c.approvals.is_empty() {
+        return Activity::Asking;
+    }
+    if c.declined_at
+        .is_some_and(|t| t.elapsed().as_secs_f32() < 0.6)
+    {
+        return Activity::Declined;
+    }
     if c.is_busy() {
-        let last = turn
-            .iter()
-            .rev()
-            .find(|e| matches!(e, Entry::Agent { .. } | Entry::Command { .. }));
+        let last = turn.iter().rev().find(|e| {
+            matches!(
+                e,
+                Entry::Agent { .. } | Entry::Command { .. } | Entry::FileChange { .. }
+            )
+        });
         return match last {
             Some(Entry::Command { status, .. })
                 if *status == corrode_protocol::CommandStatus::InProgress =>
             {
                 Activity::Command
             }
-            Some(Entry::Agent { .. }) => Activity::Typing,
+            Some(Entry::Agent { .. } | Entry::FileChange { .. }) => Activity::Typing,
             _ => Activity::Thinking,
         };
     }

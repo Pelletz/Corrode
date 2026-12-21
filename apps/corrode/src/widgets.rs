@@ -212,19 +212,22 @@ pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> Response {
 /// A right-click menu for `response`: a rounded card with a thin border and
 /// a soft shadow, like the macOS context menus.
 pub fn menu(response: &Response) -> egui::Popup<'_> {
-    egui::Popup::context_menu(response).frame(
-        egui::Frame::new()
-            .fill(theme::CARD)
-            .stroke(Stroke::new(1.0, theme::CARD_STROKE))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::same(5))
-            .shadow(egui::Shadow {
-                offset: [0, 6],
-                blur: 18,
-                spread: 0,
-                color: Color32::from_black_alpha(90),
-            }),
-    )
+    egui::Popup::context_menu(response).frame(menu_frame())
+}
+
+/// The look of Corrode's menus.
+pub fn menu_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(Stroke::new(1.0, theme::CARD_STROKE))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::same(5))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        })
 }
 
 /// A row in a right-click menu: icon and text in regular weight,
