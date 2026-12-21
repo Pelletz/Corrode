@@ -1,0 +1,233 @@
+//! The requests and notifications milestone 1 needs, with their params and
+//! response types. Each block names the schema file it follows.
+
+use crate::{Notification, Request};
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// initialize  (schemas/v1/InitializeParams.json, InitializeResponse.json)
+// ---------------------------------------------------------------------------
+
+/// `initialize`: the first request on every connection.
+pub enum Initialize {}
+
+impl Request for Initialize {
+    const METHOD: &'static str = "initialize";
+    type Params = InitializeParams;
+    type Response = InitializeResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeParams {
+    pub client_info: ClientInfo,
+}
+
+/// Who we are. The app-server uses this e.g. for its user agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeResponse {
+    /// Absolute path to the server's `$CODEX_HOME`.
+    pub codex_home: String,
+    /// For example `"unix"` or `"windows"`.
+    pub platform_family: String,
+    /// For example `"macos"`, `"linux"` or `"windows"`.
+    pub platform_os: String,
+    pub user_agent: String,
+}
+
+/// `initialized`: sent right after the `initialize` response arrived.
+pub enum Initialized {}
+
+impl Notification for Initialized {
+    const METHOD: &'static str = "initialized";
+}
+
+// ---------------------------------------------------------------------------
+// account/read  (schemas/v2/GetAccountParams.json, GetAccountResponse.json)
+// ---------------------------------------------------------------------------
+
+/// `account/read`: which account the app-server is signed in with.
+pub enum AccountRead {}
+
+impl Request for AccountRead {
+    const METHOD: &'static str = "account/read";
+    type Params = GetAccountParams;
+    type Response = GetAccountResponse;
+}
+
+// `Default` lets us write `GetAccountParams::default()` for "no options".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetAccountParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetAccountResponse {
+    /// `None` means: not signed in.
+    #[serde(default)]
+    pub account: Option<Account>,
+    pub requires_openai_auth: bool,
+}
+
+/// The kind of account. In JSON the variant sits in a `"type"` field
+/// (`{"type":"chatgpt", ...}`), which serde calls an internally tagged enum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Account {
+    ApiKey,
+    #[serde(rename_all = "camelCase")]
+    Chatgpt {
+        email: Option<String>,
+        /// Kept as a string: the schema's list of plans grows often.
+        plan_type: String,
+        #[serde(default)]
+        workspace_name: Option<String>,
+    },
+    AmazonBedrock,
+    Gcp,
+    /// Any account type a newer Codex adds that we don't know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+// ---------------------------------------------------------------------------
+// model/list  (schemas/v2/ModelListParams.json, ModelListResponse.json)
+// ---------------------------------------------------------------------------
+
+/// `model/list`: the models available to this account (paginated).
+pub enum ModelList {}
+
+impl Request for ModelList {
+    const METHOD: &'static str = "model/list";
+    type Params = ModelListParams;
+    type Response = ModelListResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelListParams {
+    /// Cursor from the previous page, `None` for the first page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelListResponse {
+    pub data: Vec<Model>,
+    /// `None` means: this was the last page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// One model. Only the fields Corrode shows so far; the schema has more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Model {
+    pub id: String,
+    pub model: String,
+    pub display_name: String,
+    pub description: String,
+    pub hidden: bool,
+    pub is_default: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Our hand-written method names must exist in the official schema.
+    /// `include_str!` reads the file at compile time.
+    #[test]
+    fn method_names_exist_in_schema() {
+        fn methods(schema: &str) -> Vec<String> {
+            let v: Value = serde_json::from_str(schema).unwrap();
+            v["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|variant| {
+                    variant["properties"]["method"]["enum"][0]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        }
+        let requests = methods(include_str!("../../../schemas/ClientRequest.json"));
+        for m in [Initialize::METHOD, AccountRead::METHOD, ModelList::METHOD] {
+            assert!(requests.iter().any(|r| r == m), "{m} missing in schema");
+        }
+        let notifications = methods(include_str!("../../../schemas/ClientNotification.json"));
+        assert!(notifications.iter().any(|n| n == Initialized::METHOD));
+    }
+
+    #[test]
+    fn initialize_params_are_camel_case() {
+        let p = InitializeParams {
+            client_info: ClientInfo {
+                name: "corrode".into(),
+                title: Some("Corrode".into()),
+                version: "0.1.0".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({"clientInfo": {"name": "corrode", "title": "Corrode", "version": "0.1.0"}})
+        );
+    }
+
+    #[test]
+    fn reads_accounts() {
+        let r: GetAccountResponse = serde_json::from_value(json!({
+            "account": {"type": "chatgpt", "email": "a@b.c", "planType": "plus"},
+            "requiresOpenaiAuth": true
+        }))
+        .unwrap();
+        assert!(
+            matches!(r.account, Some(Account::Chatgpt { ref plan_type, .. }) if plan_type == "plus")
+        );
+
+        let r: GetAccountResponse =
+            serde_json::from_value(json!({"account": null, "requiresOpenaiAuth": true})).unwrap();
+        assert_eq!(r.account, None);
+
+        let r: GetAccountResponse = serde_json::from_value(
+            json!({"account": {"type": "somethingNew"}, "requiresOpenaiAuth": false}),
+        )
+        .unwrap();
+        assert_eq!(r.account, Some(Account::Unknown));
+    }
+
+    #[test]
+    fn reads_models_and_ignores_extra_fields() {
+        let r: ModelListResponse = serde_json::from_value(json!({
+            "data": [{
+                "id": "m1", "model": "m1", "displayName": "Model One",
+                "description": "d", "hidden": false, "isDefault": true,
+                "defaultReasoningEffort": "medium", "supportedReasoningEfforts": []
+            }],
+            "nextCursor": null
+        }))
+        .unwrap();
+        assert_eq!(r.data[0].display_name, "Model One");
+        assert!(r.next_cursor.is_none());
+    }
+}

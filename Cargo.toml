@@ -17,3 +17,8 @@ repository = "https://github.com/Pelletz/Corrode"
 corrode-protocol = { path = "crates/protocol" }
 corrode-rpc = { path = "crates/rpc" }
 corrode-session = { path = "crates/session" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "process", "rt", "sync"] }
+thiserror = "2.0.21"
+eframe = "0.38.1"
