@@ -203,10 +203,62 @@ pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> Response {
     };
     icons::paint(ui.painter(), symbol, icon, color);
     if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        response
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
     }
+}
+
+/// A primary action in Corrode's one dialog-button style.
+pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    let text = RichText::new(text).color(theme::ON_ACCENT);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let padding = egui::vec2(12.0, 7.0);
+    let size = galley.size() + padding * 2.0;
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let h = ease(
+        ui,
+        response.id.with("hover"),
+        response.hovered(),
+        HOVER_TIME,
+    );
+    let fill = mix(theme::ACCENT, egui::Color32::WHITE, h * 0.12);
+    ui.painter().rect_filled(rect, 9.0, fill);
+    ui.painter()
+        .galley(rect.min + padding, galley, theme::ON_ACCENT);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A destructive confirmation in the same geometry as primary_button.
+pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    let text = RichText::new(text).color(egui::Color32::WHITE);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let padding = egui::vec2(12.0, 7.0);
+    let size = galley.size() + padding * 2.0;
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let h = ease(
+        ui,
+        response.id.with("hover"),
+        response.hovered(),
+        HOVER_TIME,
+    );
+    let fill = mix(theme::DANGER.gamma_multiply(0.80), theme::DANGER, h * 0.20);
+    ui.painter().rect_filled(rect, 9.0, fill);
+    ui.painter()
+        .galley(rect.min + padding, galley, egui::Color32::WHITE);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A small ring that fills up clockwise, for usage. Pink, red near the end.
