@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use corrode_ghost::{Animator, Scene};
 use corrode_protocol::{
-    ApprovalDecision, CommandStatus, FileUpdateChange, PatchChangeKind, RequestId, Thread,
+    Account, ApprovalDecision, CommandStatus, FileUpdateChange, PatchChangeKind, RequestId, Thread,
 };
 use corrode_session::{
     Access, Approval, ApprovalKind, Connection, Conversation, Entry, Event, Load, Session,
@@ -51,6 +51,9 @@ pub struct CorrodeApp {
     /// The chat waiting for a new name.
     rename_thread: Option<Thread>,
     rename_text: String,
+    profile_dialog: bool,
+    settings_dialog: bool,
+    confirm_logout: bool,
     /// "Give Codex full access?" is open.
     confirm_full: bool,
 }
@@ -81,7 +84,9 @@ enum Action {
     Archive(Thread),
     Unarchive(Thread),
     Login,
-    Logout,
+    OpenProfile,
+    OpenSettings,
+    AskLogout,
     /// The user answered an approval card.
     Answer(RequestId, ApprovalDecision),
     /// A new access level from the chip. Full access asks first.
@@ -108,6 +113,9 @@ impl CorrodeApp {
             confirm_delete: None,
             rename_thread: None,
             rename_text: String::new(),
+            profile_dialog: false,
+            settings_dialog: false,
+            confirm_logout: false,
             confirm_full: false,
         }
     }
@@ -141,7 +149,9 @@ impl CorrodeApp {
                 thread_id: thread.id,
             }),
             Action::Login => self.backend.send(Command::Login),
-            Action::Logout => self.backend.send(Command::Logout),
+            Action::OpenProfile => self.profile_dialog = true,
+            Action::OpenSettings => self.settings_dialog = true,
+            Action::AskLogout => self.confirm_logout = true,
             Action::Answer(id, decision) => self.answer(&id, decision),
             Action::SetAccess(Access::Full) => self.confirm_full = true,
             Action::SetAccess(access) => self.session.access = access,
@@ -225,6 +235,168 @@ impl CorrodeApp {
         }
     }
 
+    fn profile_dialog(&mut self, ctx: &egui::Context) {
+        if !self.profile_dialog {
+            return;
+        }
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::same(20));
+        let response = egui::Modal::new(Id::unique("profile"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.horizontal(|ui| {
+                    let rect = egui::Rect::from_center_size(
+                        ui.cursor().left_top() + egui::vec2(18.0, 18.0),
+                        egui::vec2(36.0, 36.0),
+                    );
+                    ui.add_space(36.0);
+                    ui.painter()
+                        .circle_filled(rect.center(), 18.0, theme::ACCENT);
+                    let initials = account_initials_from_session(&self.session);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initials,
+                        egui::FontId::proportional(14.0),
+                        theme::ON_ACCENT,
+                    );
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(account_name_from_session(&self.session))
+                                .size(16.0)
+                                .color(theme::TEXT),
+                        );
+                        ui.label(
+                            RichText::new(account_detail_from_session(&self.session))
+                                .small()
+                                .color(theme::WEAK),
+                        );
+                    });
+                });
+                ui.add_space(16.0);
+                ui.label(RichText::new("Account").small().color(theme::WEAK));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(account_label_from_session(&self.session)).color(theme::TEXT),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::chip(ui, RichText::new("Close"), true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if response.response.clicked_elsewhere() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.profile_dialog = false;
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings_dialog {
+            return;
+        }
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::same(20));
+        let response = egui::Modal::new(Id::unique("settings"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Settings").size(18.0).color(theme::TEXT));
+                ui.add_space(12.0);
+                ui.label(RichText::new("Default access").small().color(theme::WEAK));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for access in Access::ALL {
+                        let selected = self.session.access == access;
+                        if widgets::chip(
+                            ui,
+                            RichText::new(access.label()).color(if selected {
+                                theme::ON_ACCENT
+                            } else {
+                                theme::TEXT
+                            }),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.session.access = access;
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::chip(ui, RichText::new("Close"), true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if response.response.clicked_elsewhere() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.settings_dialog = false;
+        }
+    }
+
+    fn confirm_logout_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_logout {
+            return;
+        }
+        let mut answer = None;
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::same(20));
+        let response = egui::Modal::new(Id::unique("confirm-logout"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::LogOut, theme::DANGER);
+                    ui.label(RichText::new("Log out?").size(18.0).color(theme::TEXT));
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Corrode will disconnect this ChatGPT account.")
+                        .color(theme::WEAK),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::danger_button(ui, "Log out").clicked() {
+                        answer = Some(true);
+                    }
+                    if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if response.response.clicked_elsewhere() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.backend.send(Command::Logout);
+                self.confirm_logout = false;
+            }
+            Some(false) => self.confirm_logout = false,
+            None => {}
+        }
+    }
+
     /// Rename an existing chat in a small modal, in the same visual language
     /// as delete and full-access confirmations.
     fn rename_dialog(&mut self, ctx: &egui::Context) {
@@ -250,11 +422,7 @@ impl CorrodeApp {
                 );
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save = widgets::chip(
-                        ui,
-                        RichText::new("Save").color(egui::Color32::from_rgb(35, 25, 28)),
-                        true,
-                    );
+                    let save = widgets::primary_button(ui, "Save");
                     if save.clicked()
                         || (response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                     {
@@ -325,12 +493,8 @@ impl CorrodeApp {
                 );
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let allow = egui::Button::new(
-                        RichText::new("Allow full access").color(egui::Color32::WHITE),
-                    )
-                    .fill(egui::Color32::from_rgb(190, 62, 52))
-                    .corner_radius(9);
-                    if ui.add(allow).clicked() {
+                    let allow = widgets::danger_button(ui, "Allow full access");
+                    if allow.clicked() {
                         answer = Some(true);
                     }
                     if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
@@ -379,11 +543,8 @@ impl CorrodeApp {
                 );
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let delete =
-                        egui::Button::new(RichText::new("Delete").color(egui::Color32::WHITE))
-                            .fill(egui::Color32::from_rgb(190, 62, 52))
-                            .corner_radius(9);
-                    if ui.add(delete).clicked() {
+                    let delete = widgets::danger_button(ui, "Delete");
+                    if delete.clicked() {
                         answer = Some(true);
                     }
                     if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
@@ -517,8 +678,12 @@ impl eframe::App for CorrodeApp {
 
         let mut actions = Vec::new();
         // Esc stops Codex, unless it's closing the delete dialog.
-        let dialog_open =
-            self.confirm_delete.is_some() || self.confirm_full || self.rename_thread.is_some();
+        let dialog_open = self.confirm_delete.is_some()
+            || self.confirm_full
+            || self.rename_thread.is_some()
+            || self.profile_dialog
+            || self.settings_dialog
+            || self.confirm_logout;
         if ui.input(|i| i.key_pressed(Key::Escape)) && !dialog_open {
             actions.push(Action::Stop);
         }
@@ -635,6 +800,9 @@ impl eframe::App for CorrodeApp {
 
         self.confirm_delete_dialog(ui.ctx());
         self.rename_dialog(ui.ctx());
+        self.profile_dialog(ui.ctx());
+        self.settings_dialog(ui.ctx());
+        self.confirm_logout_dialog(ui.ctx());
         self.confirm_full_dialog(ui.ctx());
 
         let ctx = ui.ctx().clone();
@@ -770,6 +938,57 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
 }
 
+fn account_initials_from_session(session: &Session) -> String {
+    if let Load::Ready(a) = &session.account {
+        if let Some(Account::Chatgpt {
+            email: Some(email), ..
+        }) = &a.account
+        {
+            let first = email
+                .split('@')
+                .next()
+                .unwrap_or("User")
+                .trim()
+                .chars()
+                .next()
+                .unwrap_or('U');
+            return first.to_uppercase().to_string();
+        }
+    }
+    "U".into()
+}
+
+fn account_name_from_session(session: &Session) -> String {
+    if let Load::Ready(a) = &session.account {
+        if let Some(Account::Chatgpt {
+            email: Some(email), ..
+        }) = &a.account
+        {
+            return email.split('@').next().unwrap_or("ChatGPT").to_string();
+        }
+        return account_short(a);
+    }
+    "Not signed in".into()
+}
+
+fn account_detail_from_session(session: &Session) -> String {
+    if let Load::Ready(a) = &session.account {
+        if let Some(Account::Chatgpt { plan_type, .. }) = &a.account {
+            return format!("ChatGPT · {plan_type}");
+        }
+        return account_short(a);
+    }
+    "Account".into()
+}
+
+fn account_label_from_session(session: &Session) -> String {
+    if let Load::Ready(a) = &session.account {
+        account_label(a)
+    } else {
+        "Sign in to your Codex account.".into()
+    }
+}
+
 fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.add_space(12.0);
@@ -802,24 +1021,95 @@ fn status(ui: &mut egui::Ui, session: &Session, actions: &mut Vec<Action>) {
         if let Load::Ready(a) = &session.account {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
-                // The email only shows on hover, so screenshots stay clean.
-                let account = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(account_short(a)).small().color(theme::WEAK),
-                        )
-                        .fill(egui::Color32::TRANSPARENT)
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(6),
-                    )
-                    .on_hover_text(account_label(a));
-                if account.clicked() {
-                    if a.account.is_some() {
-                        actions.push(Action::Logout);
+                let signed_in = a.account.is_some();
+                let size = egui::vec2(36.0, 32.0);
+                let (rect, account) = ui.allocate_exact_size(size, egui::Sense::click());
+                let hovered = ui.ctx().animate_bool_with_time(
+                    account.id.with("hover"),
+                    account.hovered(),
+                    0.12,
+                );
+                let fill = widgets::mix(egui::Color32::TRANSPARENT, theme::HOVER, hovered);
+                ui.painter().rect_filled(rect, 8.0, fill);
+                ui.painter().circle_filled(
+                    egui::pos2(rect.center().x, rect.center().y),
+                    13.0,
+                    if signed_in {
+                        theme::ACCENT
                     } else {
-                        actions.push(Action::Login);
-                    }
-                }
+                        theme::CHIP_HOVER
+                    },
+                );
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    account_initials_from_session(session),
+                    egui::FontId::proportional(11.0),
+                    if signed_in {
+                        theme::ON_ACCENT
+                    } else {
+                        theme::WEAK
+                    },
+                );
+                account
+                    .clone()
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                egui::Popup::menu(&account)
+                    .frame(widgets::menu_frame())
+                    .show(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.painter().circle_filled(
+                                ui.cursor().left_top() + egui::vec2(18.0, 18.0),
+                                18.0,
+                                if signed_in {
+                                    theme::ACCENT
+                                } else {
+                                    theme::CHIP_HOVER
+                                },
+                            );
+                            ui.add_space(36.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(account_name_from_session(session))
+                                        .size(14.0)
+                                        .color(theme::TEXT),
+                                );
+                                ui.label(
+                                    RichText::new(account_detail_from_session(session))
+                                        .small()
+                                        .color(theme::WEAK),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        if signed_in {
+                            if widgets::menu_item(ui, Icon::User, "Profile", theme::TEXT).clicked()
+                            {
+                                actions.push(Action::OpenProfile);
+                                ui.close();
+                            }
+                            if widgets::menu_item(ui, Icon::Settings, "Settings", theme::TEXT)
+                                .clicked()
+                            {
+                                actions.push(Action::OpenSettings);
+                                ui.close();
+                            }
+                            if widgets::menu_item(ui, Icon::LogOut, "Log out", theme::DANGER)
+                                .clicked()
+                            {
+                                actions.push(Action::AskLogout);
+                                ui.close();
+                            }
+                        } else if widgets::menu_item(ui, Icon::User, "Log in", theme::ACCENT)
+                            .clicked()
+                        {
+                            actions.push(Action::Login);
+                            ui.close();
+                        }
+                    });
             });
         }
     });
@@ -1594,16 +1884,8 @@ fn approval_card(
             }
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let allow = egui::Button::new(
-                    RichText::new("Allow  \u{2318}\u{23CE}").color(theme::ON_ACCENT),
-                )
-                .fill(theme::ACCENT)
-                .corner_radius(9);
-                if ui
-                    .add(allow)
-                    .on_hover_text("Allow once (Command+Return)")
-                    .clicked()
-                {
+                let allow = widgets::primary_button(ui, "Allow  \u{2318}\u{23CE}");
+                if allow.on_hover_text("Allow once (Command+Return)").clicked() {
                     actions.push(Action::Answer(
                         approval.id.clone(),
                         ApprovalDecision::Accept,
