@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
+    AccountLoginStart, AccountLoginStartParams, AccountLoginStartResponse, AccountLogout,
     AccountRead, ApprovalDecision, ApprovalResponse, ClientInfo, GetAccountParams, Model,
     ModelList, ModelListParams, RateLimitsRead, RequestId, SandboxMode, ServerNotification,
-    ServerRequest, ThreadDelete, ThreadDeleteParams, ThreadList, ThreadListParams, ThreadResume,
-    ThreadResumeParams, ThreadStart, ThreadStartParams, TurnInterrupt, TurnInterruptParams,
-    TurnStart, TurnStartParams, UserInput,
+    ServerRequest, ThreadArchive, ThreadArchiveParams, ThreadDelete, ThreadDeleteParams,
+    ThreadList, ThreadListParams, ThreadResume, ThreadResumeParams, ThreadSetName,
+    ThreadSetNameParams, ThreadStart, ThreadStartParams, ThreadUnarchive, ThreadUnarchiveParams,
+    TurnInterrupt, TurnInterruptParams, TurnStart, TurnStartParams, UserInput,
 };
 use corrode_rpc::{AppServer, METHOD_NOT_FOUND, RpcError, ServerMessage};
 use corrode_session::{Access, Approval, ApprovalKind, Event};
@@ -53,6 +55,23 @@ pub enum Command {
     Delete {
         thread_id: String,
     },
+    /// Archive a thread; its normal sidebar row disappears.
+    Archive {
+        thread_id: String,
+    },
+    /// Return an archived thread to the normal sidebar list.
+    Unarchive {
+        thread_id: String,
+    },
+    /// Replace the thread name shown in the sidebar.
+    Rename {
+        thread_id: String,
+        name: String,
+    },
+    /// Start a browser-based ChatGPT sign-in.
+    Login,
+    /// Sign out the app-server account.
+    Logout,
 }
 
 /// The window's handle to the background thread.
@@ -244,6 +263,77 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
                 Err(e) => ui.send(Event::DeleteFailed(e.to_string())),
             }
         }
+        Command::Archive { thread_id } => {
+            match client
+                .request::<ThreadArchive>(&ThreadArchiveParams {
+                    thread_id: thread_id.clone(),
+                })
+                .await
+            {
+                Ok(_) => {
+                    ui.send(Event::ThreadArchived(thread_id));
+                    refresh_threads(&server, &ui).await;
+                }
+                Err(e) => ui.send(Event::ThreadArchiveFailed(e.to_string())),
+            }
+        }
+        Command::Unarchive { thread_id } => {
+            match client
+                .request::<ThreadUnarchive>(&ThreadUnarchiveParams {
+                    thread_id: thread_id.clone(),
+                })
+                .await
+            {
+                Ok(_) => refresh_threads(&server, &ui).await,
+                Err(e) => ui.send(Event::ThreadUnarchiveFailed(e.to_string())),
+            }
+        }
+        Command::Rename { thread_id, name } => {
+            match client
+                .request::<ThreadSetName>(&ThreadSetNameParams {
+                    thread_id: thread_id.clone(),
+                    name: name.clone(),
+                })
+                .await
+            {
+                Ok(_) => ui.send(Event::ThreadRenamed {
+                    thread_id,
+                    name: Some(name),
+                }),
+                Err(e) => ui.send(Event::ThreadRenameFailed(e.to_string())),
+            }
+        }
+        Command::Login => {
+            let params = AccountLoginStartParams::Chatgpt {
+                app_brand: Some("codex".into()),
+                codex_streamlined_login: true,
+                use_hosted_login_success_page: true,
+            };
+            match client.request::<AccountLoginStart>(&params).await {
+                Ok(AccountLoginStartResponse::Chatgpt { auth_url, login_id }) => {
+                    open_browser(&auth_url);
+                    ui.send(Event::LoginStarted { auth_url, login_id });
+                }
+                Ok(_) => ui.send(Event::LoginFailed(
+                    "The app-server returned a sign-in method that Corrode does not support."
+                        .into(),
+                )),
+                Err(e) => ui.send(Event::LoginFailed(e.to_string())),
+            }
+        }
+        Command::Logout => {
+            if let Err(e) = client.request::<AccountLogout>(&()).await {
+                ui.send(Event::LoginFailed(format!("Could not sign out: {e}")));
+            } else {
+                match client
+                    .request::<AccountRead>(&GetAccountParams::default())
+                    .await
+                {
+                    Ok(account) => ui.send(Event::AccountLoaded(account)),
+                    Err(e) => ui.send(Event::AccountFailed(e.to_string())),
+                }
+            }
+        }
         Command::Interrupt { thread_id, turn_id } => {
             let params = TurnInterruptParams {
                 thread_id: thread_id.clone(),
@@ -298,14 +388,60 @@ async fn refresh_rate_limits(server: &AppServer, ui: &Ui) {
 
 /// Reload the sidebar's list of conversations.
 async fn refresh_threads(server: &AppServer, ui: &Ui) {
-    let params = ThreadListParams {
+    let normal = ThreadListParams {
         limit: Some(50),
+        archived: Some(false),
         ..Default::default()
     };
-    match server.client().request::<ThreadList>(&params).await {
-        Ok(r) => ui.send(Event::ThreadsLoaded(r.data)),
+    let archived = ThreadListParams {
+        limit: Some(50),
+        archived: Some(true),
+        ..Default::default()
+    };
+    let mut threads = Vec::new();
+    match server.client().request::<ThreadList>(&normal).await {
+        Ok(r) => threads.extend(r.data),
+        Err(e) => {
+            ui.send(Event::ThreadsFailed(e.to_string()));
+            return;
+        }
+    }
+    match server.client().request::<ThreadList>(&archived).await {
+        Ok(r) => {
+            threads.extend(r.data);
+            ui.send(Event::ThreadsLoaded(threads));
+        }
         Err(e) => ui.send(Event::ThreadsFailed(e.to_string())),
     }
+}
+
+async fn refresh_account(server: &AppServer, ui: &Ui) {
+    match server
+        .client()
+        .request::<AccountRead>(&GetAccountParams::default())
+        .await
+    {
+        Ok(account) => ui.send(Event::AccountLoaded(account)),
+        Err(e) => ui.send(Event::AccountFailed(e.to_string())),
+    }
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    #[cfg(target_os = "windows")]
+    let program = "cmd";
+
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new(program).arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new(program).arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new(program)
+        .args(["/C", "start", "", url])
+        .spawn();
 }
 
 fn handle_server_message(server: &Arc<AppServer>, ui: &Ui, message: ServerMessage) {
@@ -320,6 +456,22 @@ fn handle_server_message(server: &Arc<AppServer>, ui: &Ui, message: ServerMessag
                         tokio::spawn(async move {
                             refresh_threads(&server, &ui).await;
                             refresh_rate_limits(&server, &ui).await;
+                        });
+                    }
+                    if matches!(n, ServerNotification::AccountLoginCompleted(_)) {
+                        let (server, ui) = (Arc::clone(server), ui.clone());
+                        tokio::spawn(async move {
+                            refresh_account(&server, &ui).await;
+                        });
+                    }
+                    if matches!(
+                        n,
+                        ServerNotification::ThreadArchived(_)
+                            | ServerNotification::ThreadUnarchived(_)
+                    ) {
+                        let (server, ui) = (Arc::clone(server), ui.clone());
+                        tokio::spawn(async move {
+                            refresh_threads(&server, &ui).await;
                         });
                     }
                     ui.send(Event::Server(n));

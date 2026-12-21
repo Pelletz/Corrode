@@ -103,6 +103,86 @@ pub enum Account {
     Unknown,
 }
 
+/// `account/login/start`: begin sign-in in the user's browser.
+pub enum AccountLoginStart {}
+
+impl Request for AccountLoginStart {
+    const METHOD: &'static str = "account/login/start";
+    type Params = AccountLoginStartParams;
+    type Response = AccountLoginStartResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AccountLoginStartParams {
+    #[serde(rename_all = "camelCase")]
+    Chatgpt {
+        #[serde(default)]
+        app_brand: Option<String>,
+        #[serde(default)]
+        codex_streamlined_login: bool,
+        #[serde(default)]
+        use_hosted_login_success_page: bool,
+    },
+    ChatgptDeviceCode,
+    ApiKey {
+        api_key: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AccountLoginStartResponse {
+    ApiKey,
+    Chatgpt {
+        auth_url: String,
+        login_id: String,
+    },
+    ChatgptDeviceCode {
+        login_id: String,
+        user_code: String,
+        verification_url: String,
+    },
+    ChatgptAuthTokens,
+    AmazonBedrock,
+    /// Any login mode a newer app-server adds.
+    #[serde(other)]
+    Unknown,
+}
+
+/// `account/login/cancel`: stop a pending browser or device-code login.
+pub enum AccountLoginCancel {}
+
+impl Request for AccountLoginCancel {
+    const METHOD: &'static str = "account/login/cancel";
+    type Params = AccountLoginCancelParams;
+    type Response = AccountLoginCancelResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginCancelParams {
+    pub login_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginCancelResponse {
+    pub status: String,
+}
+
+/// `account/logout`: remove the app-server account.
+pub enum AccountLogout {}
+
+impl Request for AccountLogout {
+    const METHOD: &'static str = "account/logout";
+    type Params = ();
+    type Response = AccountLogoutResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountLogoutResponse {}
+
 // ---------------------------------------------------------------------------
 // model/list  (schemas/v2/ModelListParams.json, ModelListResponse.json)
 // ---------------------------------------------------------------------------
@@ -307,6 +387,8 @@ pub enum SandboxPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub id: String,
+    #[serde(default)]
+    pub archived: bool,
     /// A generated title, once Codex has made one.
     #[serde(default)]
     pub name: Option<String>,
@@ -400,6 +482,61 @@ impl Request for ThreadDelete {
 pub struct ThreadDeleteParams {
     pub thread_id: String,
 }
+
+/// `thread/archive`: hide a conversation from the normal thread list.
+pub enum ThreadArchive {}
+
+impl Request for ThreadArchive {
+    const METHOD: &'static str = "thread/archive";
+    type Params = ThreadArchiveParams;
+    type Response = ThreadArchiveResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadArchiveParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadArchiveResponse {}
+
+/// `thread/unarchive`: show an archived conversation again.
+pub enum ThreadUnarchive {}
+
+impl Request for ThreadUnarchive {
+    const METHOD: &'static str = "thread/unarchive";
+    type Params = ThreadUnarchiveParams;
+    type Response = ThreadUnarchiveResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUnarchiveParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadUnarchiveResponse {}
+
+/// `thread/name/set`: replace the generated or user-visible thread name.
+pub enum ThreadSetName {}
+
+impl Request for ThreadSetName {
+    const METHOD: &'static str = "thread/name/set";
+    type Params = ThreadSetNameParams;
+    type Response = ThreadSetNameResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetNameParams {
+    pub thread_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSetNameResponse {}
 
 // ---------------------------------------------------------------------------
 // turn/start, turn/interrupt  (schemas/v2/TurnStart*.json, TurnInterrupt*.json)
