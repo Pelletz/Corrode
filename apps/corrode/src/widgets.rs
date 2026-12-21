@@ -209,6 +209,33 @@ pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> Response {
     }
 }
 
+/// A small ring that fills up clockwise, for usage. Turns red near the end.
+pub fn meter(ui: &mut Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+    let fraction = fraction.clamp(0.0, 1.0);
+    let c = rect.center();
+    let r = 4.5;
+    ui.painter()
+        .circle_stroke(c, r, Stroke::new(2.0, theme::CHIP_HOVER));
+    if fraction > 0.0 {
+        let color = if fraction >= 0.9 {
+            theme::DANGER
+        } else {
+            theme::WEAK
+        };
+        let steps = (fraction * 40.0).ceil().max(2.0) as usize;
+        let start = -std::f32::consts::FRAC_PI_2;
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|k| {
+                let a = start + std::f32::consts::TAU * fraction * k as f32 / steps as f32;
+                c + egui::vec2(a.cos(), a.sin()) * r
+            })
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(points, Stroke::new(2.0, color)));
+    }
+}
+
 /// A right-click menu for `response`: a rounded card with a thin border and
 /// a soft shadow, like the macOS context menus.
 pub fn menu(response: &Response) -> egui::Popup<'_> {

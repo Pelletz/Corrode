@@ -150,6 +150,72 @@ pub struct Model {
 }
 
 // ---------------------------------------------------------------------------
+// account/rateLimits/read  (schemas/v2/GetAccountRateLimitsResponse.json)
+// ---------------------------------------------------------------------------
+
+/// `account/rateLimits/read`: how much of the plan's limits is used.
+pub enum RateLimitsRead {}
+
+impl Request for RateLimitsRead {
+    const METHOD: &'static str = "account/rateLimits/read";
+    type Params = GetRateLimitsParams;
+    type Response = GetRateLimitsResponse;
+}
+
+/// No options: an empty object.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GetRateLimitsParams {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRateLimitsResponse {
+    pub rate_limits: RateLimitSnapshot,
+}
+
+/// The limits of the plan. Every field may be missing; a rolling update
+/// only carries what changed (schema: `RateLimitSnapshot`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitSnapshot {
+    /// The short window, e.g. 5 hours.
+    #[serde(default)]
+    pub primary: Option<RateLimitWindow>,
+    /// The long window, e.g. a week.
+    #[serde(default)]
+    pub secondary: Option<RateLimitWindow>,
+    /// "free", "plus", "pro", ... kept as text, the list keeps growing.
+    #[serde(default)]
+    pub plan_type: Option<String>,
+}
+
+impl RateLimitSnapshot {
+    /// Take what a rolling update brings; keep the rest.
+    pub fn merge(&mut self, update: RateLimitSnapshot) {
+        if update.primary.is_some() {
+            self.primary = update.primary;
+        }
+        if update.secondary.is_some() {
+            self.secondary = update.secondary;
+        }
+        if update.plan_type.is_some() {
+            self.plan_type = update.plan_type;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindow {
+    pub used_percent: i32,
+    /// How long the window is, in minutes.
+    #[serde(default)]
+    pub window_duration_mins: Option<i64>,
+    /// Unix time in seconds when it starts over.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
 // thread/start  (schemas/v2/ThreadStartParams.json, ThreadStartResponse.json)
 // ---------------------------------------------------------------------------
 
@@ -668,6 +734,25 @@ mod tests {
         }
         let p = &t["properties"];
         assert!(p.get("approvalPolicy").is_some() && p.get("sandboxPolicy").is_some());
+    }
+
+    #[test]
+    fn rate_limit_fields_exist_in_schema() {
+        if !crate::test_schema::available() {
+            return;
+        }
+        let s = schema(&crate::test_schema::text(
+            "v2/GetAccountRateLimitsResponse.json",
+        ));
+        assert!(s["properties"].get("rateLimits").is_some());
+        let snap = &s["definitions"]["RateLimitSnapshot"]["properties"];
+        for f in ["primary", "secondary", "planType"] {
+            assert!(snap.get(f).is_some(), "{f} missing");
+        }
+        let win = &s["definitions"]["RateLimitWindow"]["properties"];
+        for f in ["usedPercent", "windowDurationMins", "resetsAt"] {
+            assert!(win.get(f).is_some(), "{f} missing");
+        }
     }
 
     #[test]

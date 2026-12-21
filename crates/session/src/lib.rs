@@ -9,8 +9,8 @@ mod conversation;
 pub use conversation::{Approval, ApprovalKind, Conversation, Entry, TurnState};
 
 use corrode_protocol::{
-    Account, ApprovalPolicy, GetAccountResponse, InitializeResponse, Model, SandboxPolicy,
-    ServerNotification, Thread,
+    Account, ApprovalPolicy, GetAccountResponse, InitializeResponse, Model, RateLimitSnapshot,
+    SandboxPolicy, ServerNotification, Thread,
 };
 
 /// What Codex may do in a chat without asking.
@@ -88,6 +88,8 @@ pub enum Event {
     AccountFailed(String),
     ModelsLoaded(Vec<Model>),
     ModelsFailed(String),
+    /// The plan's limits, from `account/rateLimits/read`.
+    RateLimitsLoaded(RateLimitSnapshot),
     ThreadStarted {
         thread_id: String,
         cwd: String,
@@ -194,6 +196,8 @@ pub struct Session {
     /// What Codex may do in the chat on screen. Sent with every message, so
     /// a change applies from the next message on.
     pub access: Access,
+    /// How much of the plan's limits is used, if known.
+    pub rate_limits: Option<RateLimitSnapshot>,
 }
 
 impl Session {
@@ -211,6 +215,7 @@ impl Session {
             Event::AccountFailed(e) => self.account = Load::Failed(e),
             Event::ModelsLoaded(m) => self.models = Load::Ready(m),
             Event::ModelsFailed(e) => self.models = Load::Failed(e),
+            Event::RateLimitsLoaded(r) => self.rate_limits = Some(r),
             Event::ThreadStarted {
                 thread_id,
                 cwd,
@@ -269,6 +274,12 @@ impl Session {
                 if let Some(c) = self.conversation_mut(&thread_id) {
                     c.turn_failed(error);
                 }
+            }
+            Event::Server(ServerNotification::RateLimitsUpdated(u)) => {
+                // A rolling update: merge what it brings into what we know.
+                self.rate_limits
+                    .get_or_insert_with(RateLimitSnapshot::default)
+                    .merge(u.rate_limits);
             }
             Event::Server(n) => {
                 if let ThreadState::Ready(c) = &mut self.thread {

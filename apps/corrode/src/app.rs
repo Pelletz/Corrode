@@ -1625,6 +1625,83 @@ fn composer(
                 });
             });
         });
+    usage_line(ui, session);
+}
+
+/// Under the composer, small and quiet: how full this chat's context is and
+/// how much of the plan's limits is used. Only what the server has told us.
+fn usage_line(ui: &mut egui::Ui, session: &Session) {
+    let context = session.conversation().and_then(|c| c.context_percent());
+    let limits = session.rate_limits.as_ref();
+    let windows: Vec<_> = limits
+        .into_iter()
+        .flat_map(|l| [l.primary, l.secondary])
+        .flatten()
+        .collect();
+    if context.is_none() && windows.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        if let Some(p) = context {
+            widgets::meter(ui, p as f32 / 100.0);
+            ui.label(
+                RichText::new(format!("Context {p}%"))
+                    .small()
+                    .color(theme::WEAK),
+            )
+            .on_hover_text(
+                "How full this chat's context window is. Codex compacts it when it gets full.",
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(10.0);
+            // Right to left: the long window first, so the short one reads first.
+            for w in windows.iter().rev() {
+                let name = window_name(w.window_duration_mins);
+                let hover = match w.resets_at {
+                    Some(at) => format!("{name} limit · resets {}", resets_in(at)),
+                    None => format!("{name} limit"),
+                };
+                ui.label(
+                    RichText::new(format!("{name} {}%", w.used_percent))
+                        .small()
+                        .color(theme::WEAK),
+                )
+                .on_hover_text(hover);
+                widgets::meter(ui, w.used_percent as f32 / 100.0);
+                ui.add_space(8.0);
+            }
+        });
+    });
+}
+
+/// "5h", "Weekly", ... for a limit window of this many minutes.
+fn window_name(mins: Option<i64>) -> String {
+    match mins {
+        Some(10080) => "Weekly".into(),
+        Some(1440) => "Daily".into(),
+        Some(m) if m % 1440 == 0 => format!("{}d", m / 1440),
+        Some(m) if m % 60 == 0 => format!("{}h", m / 60),
+        Some(m) => format!("{m}m"),
+        None => "Limit".into(),
+    }
+}
+
+/// "in 2h 10m" for a Unix time in seconds.
+fn resets_in(at: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(at);
+    let secs = (at - now).max(0);
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    match (d, h) {
+        (0, 0) => format!("in {}m", m.max(1)),
+        (0, _) => format!("in {h}h {m}m"),
+        _ => format!("in {d}d {h}h"),
+    }
 }
 
 /// The access level of this chat. A click opens a small menu; full access
@@ -1792,6 +1869,14 @@ mod tests {
         assert_eq!(format_duration(8000), "8s");
         assert_eq!(format_duration(95000), "1m 35s");
         assert_eq!(format_duration(10), "1s");
+    }
+
+    #[test]
+    fn limit_window_names() {
+        assert_eq!(window_name(Some(300)), "5h");
+        assert_eq!(window_name(Some(10080)), "Weekly");
+        assert_eq!(window_name(Some(2880)), "2d");
+        assert_eq!(window_name(None), "Limit");
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
     AccountRead, ApprovalDecision, ApprovalResponse, ClientInfo, GetAccountParams, Model,
-    ModelList, ModelListParams, RequestId, SandboxMode, ServerNotification, ServerRequest,
-    ThreadDelete, ThreadDeleteParams, ThreadList, ThreadListParams, ThreadResume,
+    ModelList, ModelListParams, RateLimitsRead, RequestId, SandboxMode, ServerNotification,
+    ServerRequest, ThreadDelete, ThreadDeleteParams, ThreadList, ThreadListParams, ThreadResume,
     ThreadResumeParams, ThreadStart, ThreadStartParams, TurnInterrupt, TurnInterruptParams,
     TurnStart, TurnStartParams, UserInput,
 };
@@ -148,6 +148,7 @@ async fn run(ui: Ui, mut commands: mpsc::UnboundedReceiver<Command>) {
     }
 
     refresh_threads(&server, &ui).await;
+    refresh_rate_limits(&server, &ui).await;
 
     // `Arc` so each command can run as its own task while this loop keeps
     // reading notifications. Otherwise a slow request would hold up the stream.
@@ -283,6 +284,18 @@ async fn send_message(
     }
 }
 
+/// Ask how much of the plan's limits is used. Not every account has limits
+/// (e.g. an API key), so a failure is simply not shown.
+async fn refresh_rate_limits(server: &AppServer, ui: &Ui) {
+    if let Ok(r) = server
+        .client()
+        .request::<RateLimitsRead>(&Default::default())
+        .await
+    {
+        ui.send(Event::RateLimitsLoaded(r.rate_limits));
+    }
+}
+
 /// Reload the sidebar's list of conversations.
 async fn refresh_threads(server: &AppServer, ui: &Ui) {
     let params = ThreadListParams {
@@ -304,7 +317,10 @@ fn handle_server_message(server: &Arc<AppServer>, ui: &Ui, message: ServerMessag
                     // A finished turn may have given the thread a title.
                     if matches!(n, ServerNotification::TurnCompleted(_)) {
                         let (server, ui) = (Arc::clone(server), ui.clone());
-                        tokio::spawn(async move { refresh_threads(&server, &ui).await });
+                        tokio::spawn(async move {
+                            refresh_threads(&server, &ui).await;
+                            refresh_rate_limits(&server, &ui).await;
+                        });
                     }
                     ui.send(Event::Server(n));
                 }

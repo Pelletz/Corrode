@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{RequestId, Turn, TurnError, UserInput};
+use crate::{RateLimitSnapshot, RequestId, Turn, TurnError, UserInput};
 
 // ---------------------------------------------------------------------------
 // Notifications  (schemas/ServerNotification.json, v2/*Notification.json)
@@ -28,6 +28,11 @@ pub enum ServerNotification {
     /// A request the server sent us is settled without our answer, e.g.
     /// because the turn was stopped (`serverRequest/resolved`).
     ServerRequestResolved(RequestResolvedNotification),
+    /// How many tokens the thread has used (`thread/tokenUsage/updated`).
+    TokenUsageUpdated(TokenUsageNotification),
+    /// New numbers for the plan's limits (`account/rateLimits/updated`).
+    /// Not tied to a thread.
+    RateLimitsUpdated(RateLimitsNotification),
     /// A method Corrode doesn't handle (yet).
     Other(String),
 }
@@ -51,6 +56,10 @@ impl ServerNotification {
             "serverRequest/resolved" => {
                 Self::ServerRequestResolved(serde_json::from_value(params)?)
             }
+            "thread/tokenUsage/updated" => Self::TokenUsageUpdated(serde_json::from_value(params)?),
+            "account/rateLimits/updated" => {
+                Self::RateLimitsUpdated(serde_json::from_value(params)?)
+            }
             other => Self::Other(other.to_string()),
         })
     }
@@ -63,7 +72,8 @@ impl ServerNotification {
             Self::AgentMessageDelta(n) | Self::CommandOutputDelta(n) => Some(&n.thread_id),
             Self::Error(n) => Some(&n.thread_id),
             Self::ServerRequestResolved(n) => Some(&n.thread_id),
-            Self::Other(_) => None,
+            Self::TokenUsageUpdated(n) => Some(&n.thread_id),
+            Self::RateLimitsUpdated(_) | Self::Other(_) => None,
         }
     }
 }
@@ -111,6 +121,42 @@ pub struct ErrorNotification {
 pub struct RequestResolvedNotification {
     pub thread_id: String,
     pub request_id: RequestId,
+}
+
+/// `thread/tokenUsage/updated`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageNotification {
+    pub thread_id: String,
+    pub token_usage: ThreadTokenUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTokenUsage {
+    /// The whole thread so far.
+    pub total: TokenUsage,
+    /// The last model call: about what the context window holds now.
+    pub last: TokenUsage,
+    /// How many tokens fit into the model's context.
+    #[serde(default)]
+    pub model_context_window: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+}
+
+/// `account/rateLimits/updated`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsNotification {
+    pub rate_limits: RateLimitSnapshot,
 }
 
 /// One thing that happens in a turn (schema: `ThreadItem`, tagged by `"type"`).
@@ -299,6 +345,8 @@ mod tests {
             "item/commandExecution/outputDelta",
             "error",
             "serverRequest/resolved",
+            "thread/tokenUsage/updated",
+            "account/rateLimits/updated",
         ] {
             assert!(n.iter().any(|x| x == m), "{m} missing in schema");
         }
@@ -513,5 +561,56 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_token_usage_and_rate_limits() {
+        let n = ServerNotification::parse(
+            "thread/tokenUsage/updated",
+            Some(json!({"threadId": "t", "turnId": "r", "tokenUsage": {
+                "total": {"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 20,
+                          "reasoningOutputTokens": 5, "totalTokens": 120},
+                "last": {"inputTokens": 50, "cachedInputTokens": 0, "outputTokens": 10,
+                         "reasoningOutputTokens": 0, "totalTokens": 60},
+                "modelContextWindow": 200000}})),
+        )
+        .unwrap();
+        assert_eq!(n.thread_id(), Some("t"));
+        let n = ServerNotification::parse(
+            "account/rateLimits/updated",
+            Some(
+                json!({"rateLimits": {"primary": {"usedPercent": 12, "windowDurationMins": 300,
+                        "resetsAt": 1700000000}, "secondary": null, "planType": "plus"}}),
+            ),
+        )
+        .unwrap();
+        let ServerNotification::RateLimitsUpdated(r) = n else {
+            panic!("not a rate-limit update");
+        };
+        assert_eq!(r.rate_limits.primary.unwrap().used_percent, 12);
+        assert_eq!(r.rate_limits.plan_type.as_deref(), Some("plus"));
+    }
+
+    #[test]
+    fn token_usage_fields_exist_in_schema() {
+        if !crate::test_schema::available() {
+            return;
+        }
+        let s = schema(&crate::test_schema::text(
+            "v2/ThreadTokenUsageUpdatedNotification.json",
+        ));
+        let usage = &s["definitions"]["ThreadTokenUsage"]["properties"];
+        for f in ["total", "last", "modelContextWindow"] {
+            assert!(usage.get(f).is_some(), "{f} missing");
+        }
+        let b = &s["definitions"]["TokenUsageBreakdown"]["properties"];
+        for f in [
+            "inputTokens",
+            "cachedInputTokens",
+            "outputTokens",
+            "totalTokens",
+        ] {
+            assert!(b.get(f).is_some(), "{f} missing");
+        }
     }
 }

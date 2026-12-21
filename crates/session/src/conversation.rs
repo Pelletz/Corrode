@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use corrode_protocol::{
-    CommandStatus, FileUpdateChange, RequestId, ServerNotification, ThreadItem, Turn, TurnStatus,
-    UserInput,
+    CommandStatus, FileUpdateChange, RequestId, ServerNotification, ThreadItem, ThreadTokenUsage,
+    Turn, TurnStatus, UserInput,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +24,9 @@ pub struct Conversation {
     pub approvals: Vec<Approval>,
     /// When the user last said no, for the ghost's head shake.
     pub declined_at: Option<Instant>,
+    /// Tokens used so far, once the server has told us. In a `Box` (on the
+    /// heap): it's big and rarely changes, and keeps `Conversation` small.
+    pub tokens: Option<Box<ThreadTokenUsage>>,
 }
 
 /// Codex asks before it goes on.
@@ -104,6 +107,7 @@ impl Conversation {
             status_line: None,
             approvals: Vec::new(),
             declined_at: None,
+            tokens: None,
         }
     }
 
@@ -327,8 +331,20 @@ impl Conversation {
             ServerNotification::ServerRequestResolved(r) => {
                 self.approvals.retain(|a| a.id != r.request_id);
             }
-            ServerNotification::Other(_) => {}
+            ServerNotification::TokenUsageUpdated(u) => {
+                self.tokens = Some(Box::new(u.token_usage));
+            }
+            // Account-wide, handled by the session.
+            ServerNotification::RateLimitsUpdated(_) | ServerNotification::Other(_) => {}
         }
+    }
+
+    /// How full the context window is, 0 to 100, if known.
+    pub fn context_percent(&self) -> Option<u8> {
+        let t = self.tokens.as_ref()?;
+        let window = t.model_context_window.filter(|w| *w > 0)?;
+        let used = t.last.total_tokens.max(0) as f64 / window as f64;
+        Some((used * 100.0).round().clamp(0.0, 100.0) as u8)
     }
 
     /// The user answered an approval. Returns it, so the caller can send
@@ -673,5 +689,23 @@ mod tests {
         };
         assert_eq!(changes[0].path, "/p/a.txt");
         assert_eq!(*status, CommandStatus::Completed);
+    }
+
+    #[test]
+    fn context_fill_comes_from_the_last_call() {
+        let mut c = conv();
+        assert_eq!(c.context_percent(), None);
+        let usage = |last: i64| {
+            json!({"threadId": "t", "turnId": "r", "tokenUsage": {
+                "total": {"inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0,
+                          "reasoningOutputTokens": 0, "totalTokens": 90000},
+                "last": {"inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0,
+                         "reasoningOutputTokens": 0, "totalTokens": last},
+                "modelContextWindow": 200000}})
+        };
+        c.apply(n("thread/tokenUsage/updated", usage(50000)));
+        assert_eq!(c.context_percent(), Some(25));
+        c.apply(n("thread/tokenUsage/updated", usage(250000)));
+        assert_eq!(c.context_percent(), Some(100));
     }
 }
