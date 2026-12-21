@@ -9,9 +9,10 @@ use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
     AccountRead, ApprovalDecision, ApprovalPolicy, ApprovalResponse, ClientInfo, GetAccountParams,
-    Model, ModelList, ModelListParams, SandboxMode, ServerNotification, ServerRequest, ThreadList,
-    ThreadListParams, ThreadResume, ThreadResumeParams, ThreadStart, ThreadStartParams,
-    TurnInterrupt, TurnInterruptParams, TurnStart, TurnStartParams, UserInput,
+    Model, ModelList, ModelListParams, SandboxMode, ServerNotification, ServerRequest,
+    ThreadDelete, ThreadDeleteParams, ThreadList, ThreadListParams, ThreadResume,
+    ThreadResumeParams, ThreadStart, ThreadStartParams, TurnInterrupt, TurnInterruptParams,
+    TurnStart, TurnStartParams, UserInput,
 };
 use corrode_rpc::{AppServer, METHOD_NOT_FOUND, RpcError, ServerMessage};
 use corrode_session::Event;
@@ -38,6 +39,10 @@ pub enum Command {
     Interrupt {
         thread_id: String,
         turn_id: String,
+    },
+    /// Delete a conversation for good.
+    Delete {
+        thread_id: String,
     },
 }
 
@@ -202,6 +207,18 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
         }
         Command::SendMessage { thread_id, text } => {
             send_message(&server, &ui, thread_id, text).await;
+        }
+        Command::Delete { thread_id } => {
+            let params = ThreadDeleteParams {
+                thread_id: thread_id.clone(),
+            };
+            match client.request::<ThreadDelete>(&params).await {
+                Ok(_) => {
+                    ui.send(Event::ThreadDeleted(thread_id));
+                    refresh_threads(&server, &ui).await;
+                }
+                Err(e) => ui.send(Event::DeleteFailed(e.to_string())),
+            }
         }
         Command::Interrupt { thread_id, turn_id } => {
             let params = TurnInterruptParams {

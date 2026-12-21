@@ -287,6 +287,22 @@ pub struct ThreadResumeParams {
     pub sandbox: Option<SandboxMode>,
 }
 
+/// `thread/delete`: delete a conversation for good (also for other Codex apps).
+pub enum ThreadDelete {}
+
+impl Request for ThreadDelete {
+    const METHOD: &'static str = "thread/delete";
+    type Params = ThreadDeleteParams;
+    /// The answer is an empty object.
+    type Response = serde::de::IgnoredAny;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDeleteParams {
+    pub thread_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // turn/start, turn/interrupt  (schemas/v2/TurnStart*.json, TurnInterrupt*.json)
 // ---------------------------------------------------------------------------
@@ -411,6 +427,7 @@ mod tests {
             TurnInterrupt::METHOD,
             ThreadList::METHOD,
             ThreadResume::METHOD,
+            ThreadDelete::METHOD,
         ] {
             assert!(requests.iter().any(|r| r == m), "{m} missing in schema");
         }
@@ -550,6 +567,9 @@ mod tests {
             &["name"],
         );
         check_fields(&s["definitions"]["Turn"], &["items"], &[]);
+
+        let s = schema(&crate::test_schema::text("v2/ThreadDeleteParams.json"));
+        check_fields(&s, &["threadId"], &[]);
 
         let s = schema(&crate::test_schema::text("v2/ThreadResumeParams.json"));
         check_fields(&s, &["threadId"], &["approvalPolicy", "sandbox"]);

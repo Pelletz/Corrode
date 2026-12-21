@@ -38,6 +38,10 @@ pub enum Event {
     /// The list of earlier conversations for the sidebar.
     ThreadsLoaded(Vec<Thread>),
     ThreadsFailed(String),
+    /// A conversation was deleted.
+    ThreadDeleted(String),
+    /// Deleting a conversation didn't work.
+    DeleteFailed(String),
     /// The answer to `turn/start`.
     TurnStarted {
         thread_id: String,
@@ -113,6 +117,8 @@ pub struct Session {
     pub thread: ThreadState,
     /// Earlier conversations, newest first.
     pub threads: Load<Vec<Thread>>,
+    /// A problem with the conversation list to show in the sidebar.
+    pub sidebar_error: Option<String>,
 }
 
 impl Session {
@@ -159,6 +165,19 @@ impl Session {
                 self.thread = ThreadState::Failed { cwd, error };
             }
             Event::ThreadsLoaded(threads) => self.threads = Load::Ready(threads),
+            Event::ThreadDeleted(id) => {
+                if let Load::Ready(list) = &mut self.threads {
+                    // `retain` keeps only the elements for which this is true.
+                    list.retain(|t| t.id != id);
+                }
+                // The open chat was deleted: back to a new chat in its folder.
+                if self.thread_id() == Some(id.as_str()) {
+                    let cwd = self.cwd().map(String::from);
+                    self.new_chat(cwd);
+                }
+                self.sidebar_error = None;
+            }
+            Event::DeleteFailed(e) => self.sidebar_error = Some(format!("Could not delete: {e}")),
             Event::ThreadsFailed(e) => self.threads = Load::Failed(e),
             Event::TurnStarted { thread_id, turn_id } => {
                 if let Some(c) = self.conversation_mut(&thread_id) {
@@ -423,6 +442,33 @@ mod tests {
         ]));
         assert_eq!(s.projects(5), vec!["/a".to_string(), "/b".to_string()]);
         assert_eq!(s.projects(1), vec!["/a".to_string()]);
+    }
+
+    #[test]
+    fn deleting_the_open_chat_starts_a_new_one() {
+        let mut s = Session::default();
+        let t = Thread {
+            id: "t".into(),
+            name: None,
+            preview: String::new(),
+            cwd: "/p".into(),
+            updated_at: 0,
+            turns: vec![],
+        };
+        s.apply(Event::ThreadsLoaded(vec![t]));
+        s.apply(Event::ThreadStarted {
+            thread_id: "t".into(),
+            cwd: "/p".into(),
+            model: "m".into(),
+        });
+        s.apply(Event::ThreadDeleted("t".into()));
+        assert!(s.thread_list().is_empty());
+        assert_eq!(
+            s.thread,
+            ThreadState::Draft {
+                cwd: Some("/p".into())
+            }
+        );
     }
 
     #[test]

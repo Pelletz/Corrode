@@ -43,6 +43,8 @@ pub struct CorrodeApp {
     welcome_ghost: Option<egui::Rect>,
     /// The ghost flying from the welcome screen into the chat: from where, since when.
     flight: Option<(egui::Rect, f64)>,
+    /// The chat waiting for "really delete?".
+    confirm_delete: Option<Thread>,
 }
 
 /// What the ghost in the chat shows right now.
@@ -65,6 +67,8 @@ enum Action {
     Send,
     Stop,
     Copy(String),
+    /// Right-click → "Delete chat…": ask first.
+    AskDelete(Thread),
 }
 
 impl CorrodeApp {
@@ -84,6 +88,7 @@ impl CorrodeApp {
             logo_hop: None,
             welcome_ghost: None,
             flight: None,
+            confirm_delete: None,
         }
     }
 
@@ -104,6 +109,7 @@ impl CorrodeApp {
             Action::Send => self.send(ctx.input(|i| i.time)),
             Action::Stop => self.stop(),
             Action::Copy(text) => ctx.copy_text(text),
+            Action::AskDelete(thread) => self.confirm_delete = Some(thread),
         }
     }
 
@@ -151,6 +157,63 @@ impl CorrodeApp {
                 thread_id: c.thread_id.clone(),
                 turn_id: turn_id.clone(),
             });
+        }
+    }
+
+    /// "Delete this chat?" over a dimmed window, until answered.
+    fn confirm_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(thread) = &self.confirm_delete else {
+            return;
+        };
+        let mut answer = None;
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::same(20));
+        let response = egui::Modal::new(Id::unique("confirm-delete"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(
+                    RichText::new("Delete this chat?")
+                        .size(18.0)
+                        .color(theme::TEXT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "“{}” will be deleted for good. It also disappears from the Codex app.",
+                        thread.title()
+                    ))
+                    .color(theme::WEAK),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let delete =
+                        egui::Button::new(RichText::new("Delete").color(egui::Color32::WHITE))
+                            .fill(egui::Color32::from_rgb(190, 62, 52))
+                            .corner_radius(9);
+                    if ui.add(delete).clicked() {
+                        answer = Some(true);
+                    }
+                    if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        // Esc or a click next to the dialog means "no".
+        if response.should_close() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                let thread_id = thread.id.clone();
+                self.backend.send(Command::Delete { thread_id });
+                self.confirm_delete = None;
+            }
+            Some(false) => self.confirm_delete = None,
+            None => {}
         }
     }
 
@@ -233,7 +296,8 @@ impl eframe::App for CorrodeApp {
         };
 
         let mut actions = Vec::new();
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
+        // Esc stops Codex, unless it's closing the delete dialog.
+        if ui.input(|i| i.key_pressed(Key::Escape)) && self.confirm_delete.is_none() {
             actions.push(Action::Stop);
         }
 
@@ -335,6 +399,8 @@ impl eframe::App for CorrodeApp {
             }
         }
 
+        self.confirm_delete_dialog(ui.ctx());
+
         let ctx = ui.ctx().clone();
         for action in actions {
             self.handle(&ctx, action);
@@ -422,6 +488,9 @@ fn sidebar(
     }
 
     section(ui, "Recent");
+    if let Some(e) = &session.sidebar_error {
+        ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
+    }
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match &session.threads {
@@ -449,9 +518,21 @@ fn sidebar(
                                     .truncate(),
                             );
                         });
-                    if row.on_hover_text(short_path(&thread.cwd)).clicked() && !selected {
+                    let row = row.on_hover_text(short_path(&thread.cwd));
+                    if row.clicked() && !selected {
                         actions.push(Action::Resume(thread.clone()));
                     }
+                    // Right-click: a small menu for this chat.
+                    row.context_menu(|ui| {
+                        let delete = egui::Button::new(
+                            RichText::new("🗑  Delete chat…").color(ui.visuals().error_fg_color),
+                        )
+                        .frame(false);
+                        if ui.add(delete).clicked() {
+                            actions.push(Action::AskDelete(thread.clone()));
+                            ui.close();
+                        }
+                    });
                 }
             }
         });
