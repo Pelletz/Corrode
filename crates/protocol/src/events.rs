@@ -33,6 +33,13 @@ pub enum ServerNotification {
     /// New numbers for the plan's limits (`account/rateLimits/updated`).
     /// Not tied to a thread.
     RateLimitsUpdated(RateLimitsNotification),
+    /// A thread was archived or unarchived in this or another Codex client.
+    ThreadArchived(ThreadArchivedNotification),
+    ThreadUnarchived(ThreadArchivedNotification),
+    /// A thread name changed in this or another Codex client.
+    ThreadNameUpdated(ThreadNameUpdatedNotification),
+    /// Browser or device-code sign-in finished.
+    AccountLoginCompleted(AccountLoginCompletedNotification),
     /// A method Corrode doesn't handle (yet).
     Other(String),
 }
@@ -60,6 +67,12 @@ impl ServerNotification {
             "account/rateLimits/updated" => {
                 Self::RateLimitsUpdated(serde_json::from_value(params)?)
             }
+            "thread/archived" => Self::ThreadArchived(serde_json::from_value(params)?),
+            "thread/unarchived" => Self::ThreadUnarchived(serde_json::from_value(params)?),
+            "thread/name/updated" => Self::ThreadNameUpdated(serde_json::from_value(params)?),
+            "account/login/completed" => {
+                Self::AccountLoginCompleted(serde_json::from_value(params)?)
+            }
             other => Self::Other(other.to_string()),
         })
     }
@@ -73,7 +86,9 @@ impl ServerNotification {
             Self::Error(n) => Some(&n.thread_id),
             Self::ServerRequestResolved(n) => Some(&n.thread_id),
             Self::TokenUsageUpdated(n) => Some(&n.thread_id),
-            Self::RateLimitsUpdated(_) | Self::Other(_) => None,
+            Self::ThreadArchived(n) | Self::ThreadUnarchived(n) => Some(&n.thread_id),
+            Self::ThreadNameUpdated(n) => Some(&n.thread_id),
+            Self::RateLimitsUpdated(_) | Self::AccountLoginCompleted(_) | Self::Other(_) => None,
         }
     }
 }
@@ -121,6 +136,29 @@ pub struct ErrorNotification {
 pub struct RequestResolvedNotification {
     pub thread_id: String,
     pub request_id: RequestId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadArchivedNotification {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadNameUpdatedNotification {
+    pub thread_id: String,
+    pub thread_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginCompletedNotification {
+    pub success: bool,
+    #[serde(default)]
+    pub login_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// `thread/tokenUsage/updated`

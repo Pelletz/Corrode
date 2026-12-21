@@ -111,6 +111,23 @@ pub enum Event {
     ThreadDeleted(String),
     /// Deleting a conversation didn't work.
     DeleteFailed(String),
+    ThreadArchived(String),
+    ThreadArchiveFailed(String),
+    ThreadUnarchiveFailed(String),
+    ThreadRenamed {
+        thread_id: String,
+        name: Option<String>,
+    },
+    ThreadRenameFailed(String),
+    LoginStarted {
+        auth_url: String,
+        login_id: String,
+    },
+    LoginFailed(String),
+    LoginCompleted {
+        success: bool,
+        error: Option<String>,
+    },
     /// The answer to `turn/start`.
     TurnStarted {
         thread_id: String,
@@ -264,6 +281,34 @@ impl Session {
                 self.sidebar_error = None;
             }
             Event::DeleteFailed(e) => self.sidebar_error = Some(format!("Could not delete: {e}")),
+            Event::ThreadArchived(id) => {
+                if let Load::Ready(list) = &mut self.threads {
+                    list.retain(|t| t.id != id);
+                }
+                if self.thread_id() == Some(id.as_str()) {
+                    let cwd = self.cwd().map(String::from);
+                    self.new_chat(cwd);
+                }
+                self.sidebar_error = None;
+            }
+            Event::ThreadArchiveFailed(e) => {
+                self.sidebar_error = Some(format!("Could not archive: {e}"));
+            }
+            Event::ThreadUnarchiveFailed(e) => {
+                self.sidebar_error = Some(format!("Could not unarchive: {e}"));
+            }
+            Event::ThreadRenamed { thread_id, name } => {
+                if let Load::Ready(list) = &mut self.threads {
+                    if let Some(thread) = list.iter_mut().find(|t| t.id == thread_id) {
+                        thread.name = name;
+                    }
+                }
+                self.sidebar_error = None;
+            }
+            Event::ThreadRenameFailed(e) => {
+                self.sidebar_error = Some(format!("Could not rename: {e}"));
+            }
+            Event::LoginStarted { .. } | Event::LoginFailed(_) | Event::LoginCompleted { .. } => {}
             Event::ThreadsFailed(e) => self.threads = Load::Failed(e),
             Event::TurnStarted { thread_id, turn_id } => {
                 if let Some(c) = self.conversation_mut(&thread_id) {
@@ -280,6 +325,25 @@ impl Session {
                 self.rate_limits
                     .get_or_insert_with(RateLimitSnapshot::default)
                     .merge(u.rate_limits);
+            }
+            Event::Server(ServerNotification::ThreadArchived(n)) => {
+                if let Load::Ready(list) = &mut self.threads {
+                    list.retain(|t| t.id != n.thread_id);
+                }
+            }
+            Event::Server(ServerNotification::ThreadNameUpdated(n)) => {
+                if let Load::Ready(list) = &mut self.threads {
+                    if let Some(thread) = list.iter_mut().find(|t| t.id == n.thread_id) {
+                        thread.name = n.thread_name;
+                    }
+                }
+            }
+            Event::Server(ServerNotification::AccountLoginCompleted(n)) => {
+                if n.success {
+                    self.sidebar_error = None;
+                } else if let Some(error) = n.error {
+                    self.sidebar_error = Some(format!("Sign-in failed: {error}"));
+                }
             }
             Event::Server(n) => {
                 if let ThreadState::Ready(c) = &mut self.thread {
@@ -521,6 +585,7 @@ mod tests {
         let mut s = Session::default();
         let t = Thread {
             id: "t".into(),
+            archived: false,
             name: None,
             preview: String::new(),
             cwd: "/p".into(),
