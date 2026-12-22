@@ -8,6 +8,7 @@
 
 mod app;
 mod backend;
+mod codex_path;
 mod fonts;
 mod ghost_ui;
 mod icons;

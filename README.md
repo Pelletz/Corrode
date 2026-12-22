@@ -68,7 +68,7 @@ The protocol types are written by hand and only cover what Corrode uses. Tests c
 | **0.2** Conversations | Threads, streaming answers, command output, interrupting turns | ✅ |
 | **0.3** Approvals | Approval cards for commands and file changes, diff view, access levels, context and rate-limit usage | ✅ |
 | **0.4** Threads | Resume, delete, rename and archive threads; sign-in inside the app | ✅ |
-| **0.5** macOS release | Downloadable `.app` and `.dmg` on GitHub Releases | ⏳ |
+| **0.5** macOS release | Downloadable `.app` and `.dmg` on GitHub Releases | 🚧 |
 | **0.6** Everything Codex shows | Reasoning summaries, plans and to-dos, web searches, MCP tool calls, images, sub-agents, compaction, warnings, the whole turn's diff | ⏳ |
 | **0.7** Better input | Images, `@` file mentions, skills, steering a running turn, queued messages, reasoning effort and speed | ⏳ |
 | **0.8** Every question Codex asks | Questions to the user, permission requests, MCP elicitations | ⏳ |
@@ -76,6 +76,14 @@ The protocol types are written by hand and only cover what Corrode uses. Tests c
 | **0.10** Workspace | Built-in terminal, file browser, Git status | ⏳ |
 | **0.11** Settings | Defaults for model, effort and access; MCP servers, skills, plugins and apps; usage | ⏳ |
 | Later | Linux and Windows builds, voice | 💭 |
+
+## Download
+
+Get the `.dmg` from the [latest release](https://github.com/Pelletz/Corrode/releases/latest). It runs on macOS 11 or newer, on Apple Silicon and Intel.
+
+1. Install the Codex CLI: `brew install codex` or `npm install -g @openai/codex`.
+2. Open the `.dmg` and drag Corrode onto Applications.
+3. Corrode is not signed with an Apple Developer ID, so macOS blocks the first start. Open it once, then click **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## Building from source
 
@@ -94,7 +102,9 @@ cd Corrode
 cargo run --release -p corrode
 ```
 
-Corrode looks for `codex` on your `PATH`. To use a different binary, set `CORRODE_CODEX` to its path.
+Corrode finds `codex` through your shell's `PATH`, also when it is opened from Finder. To use a different binary, set `CORRODE_CODEX` to its path.
+
+To build the app bundle and the `.dmg` yourself, run `scripts/package-macos.sh` on a Mac. Pushing a tag like `v0.5.0` does the same on GitHub Actions and publishes a release.
 
 Corrode targets macOS first. Linux and Windows builds come later.
 

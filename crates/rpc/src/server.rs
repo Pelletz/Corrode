@@ -21,7 +21,21 @@ impl AppServer {
     pub fn spawn(
         program: &str,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ServerMessage>), RpcError> {
-        let mut child = Command::new(program)
+        Self::spawn_with_path(program, None)
+    }
+
+    /// Like [`AppServer::spawn`], with the child's `PATH` set to `path`.
+    /// An app opened from Finder gets a bare `PATH`; `codex` may need more
+    /// (e.g. to find `node` when it was installed with npm).
+    pub fn spawn_with_path(
+        program: &str,
+        path: Option<&std::ffi::OsStr>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ServerMessage>), RpcError> {
+        let mut command = Command::new(program);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let mut child = command
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

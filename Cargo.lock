@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "corrode"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "corrode-ghost",
  "corrode-protocol",
@@ -688,11 +688,11 @@ dependencies = [
 
 [[package]]
 name = "corrode-ghost"
-version = "0.1.0"
+version = "0.5.0"
 
 [[package]]
 name = "corrode-protocol"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "corrode-rpc"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "corrode-protocol",
  "serde",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "corrode-session"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "corrode-protocol",
  "serde_json",

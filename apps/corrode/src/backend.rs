@@ -122,18 +122,22 @@ impl Ui {
     }
 }
 
-/// Which program to start. `codex` from PATH unless `CORRODE_CODEX` says otherwise.
-fn codex_program() -> String {
-    std::env::var("CORRODE_CODEX").unwrap_or_else(|_| "codex".to_string())
-}
-
 async fn run(ui: Ui, mut commands: mpsc::UnboundedReceiver<Command>) {
-    let program = codex_program();
-    let (server, mut messages) = match AppServer::spawn(&program) {
+    // Find `codex` the way a terminal would, also when opened from Finder.
+    let codex = match crate::codex_path::find() {
+        Ok(codex) => codex,
+        Err(e) => {
+            ui.send(Event::ConnectFailed(e));
+            return;
+        }
+    };
+    let program = codex.program.to_string_lossy();
+    let (server, mut messages) = match AppServer::spawn_with_path(&program, Some(&codex.path)) {
         Ok(started) => started,
         Err(e) => {
             ui.send(Event::ConnectFailed(format!(
-                "{e}. Is Codex installed? Set CORRODE_CODEX to its path if it's not on your PATH."
+                "{e}. {}",
+                crate::codex_path::NOT_FOUND
             )));
             return;
         }

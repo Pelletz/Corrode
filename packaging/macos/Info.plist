@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Corrode</string>
+	<key>CFBundleDisplayName</key>
+	<string>Corrode</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.pelletz.corrode</string>
+	<key>CFBundleExecutable</key>
+	<string>Corrode</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License. Not affiliated with OpenAI.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Codex works in the project folder you choose, which may be on your Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Codex works in the project folder you choose, which may be in Documents.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Codex works in the project folder you choose, which may be in Downloads.</string>
+</dict>
+</plist>
