@@ -68,7 +68,7 @@ The protocol types are written by hand and only cover what Corrode uses. Tests c
 | **0.2** Conversations | Threads, streaming answers, command output, interrupting turns | ✅ |
 | **0.3** Approvals | Approval cards for commands and file changes, diff view, access levels, context and rate-limit usage | ✅ |
 | **0.4** Threads | Resume, delete, rename and archive threads; sign-in inside the app | ✅ |
-| **0.5** macOS release | Downloadable `.app` and `.dmg` on GitHub Releases | 🚧 |
+| **0.5** macOS release | Downloadable `.app` and `.dmg` on GitHub Releases | ✅ |
 | **0.6** Everything Codex shows | Reasoning summaries, plans and to-dos, web searches, MCP tool calls, images, sub-agents, compaction, warnings, the whole turn's diff | ⏳ |
 | **0.7** Better input | Images, `@` file mentions, skills, steering a running turn, queued messages, reasoning effort and speed | ⏳ |
 | **0.8** Every question Codex asks | Questions to the user, permission requests, MCP elicitations | ⏳ |
