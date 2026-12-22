@@ -39,6 +39,12 @@ Corrode is a thin client. It starts `codex app-server` as a child process and ta
 > [!IMPORTANT]
 > Corrode is in early development. Expect rough edges, and review what you approve.
 
+## Performance
+
+<p align="center"><img src="assets/performance.svg" width="760" alt="Cold start: Corrode 0.95 s, Codex app 1.99 s. Memory when idle: Corrode 204 MB, Codex app 1,360 MB"></p>
+
+Measured with the 0.5.0 test build next to the official Codex app on the same Mac. Memory counts every process of each app, including its own `codex app-server`.
+
 ## Architecture
 
 ```
