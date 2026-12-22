@@ -68,7 +68,14 @@ The protocol types are written by hand and only cover what Corrode uses. Tests c
 | **0.2** Conversations | Threads, streaming answers, command output, interrupting turns | ✅ |
 | **0.3** Approvals | Approval cards for commands and file changes, diff view, access levels, context and rate-limit usage | ✅ |
 | **0.4** Threads | Resume, delete, rename and archive threads; sign-in inside the app | ✅ |
-| **0.5** Release | Signed macOS build, then Linux and Windows | ⏳ |
+| **0.5** macOS release | Downloadable `.app` and `.dmg` on GitHub Releases | ⏳ |
+| **0.6** Everything Codex shows | Reasoning summaries, plans and to-dos, web searches, MCP tool calls, images, sub-agents, compaction, warnings, the whole turn's diff | ⏳ |
+| **0.7** Better input | Images, `@` file mentions, skills, steering a running turn, queued messages, reasoning effort and speed | ⏳ |
+| **0.8** Every question Codex asks | Questions to the user, permission requests, MCP elicitations | ⏳ |
+| **0.9** Thread tools | Fork, undo, compact, code review, goals, search, sections | ⏳ |
+| **0.10** Workspace | Built-in terminal, file browser, Git status | ⏳ |
+| **0.11** Settings | Defaults for model, effort and access; MCP servers, skills, plugins and apps; usage | ⏳ |
+| Later | Linux and Windows builds, voice | 💭 |
 
 ## Building from source
 
@@ -89,7 +96,7 @@ cargo run --release -p corrode
 
 Corrode looks for `codex` on your `PATH`. To use a different binary, set `CORRODE_CODEX` to its path.
 
-Development so far targets macOS. Linux and Windows builds are planned but untested.
+Corrode targets macOS first. Linux and Windows builds come later.
 
 ## Contributing
 
