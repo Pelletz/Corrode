@@ -111,6 +111,27 @@ pub enum Event {
     ThreadDeleted(String),
     /// Deleting a conversation didn't work.
     DeleteFailed(String),
+    /// Our own archive or unarchive went through.
+    ThreadArchived {
+        thread_id: String,
+        archived: bool,
+    },
+    /// Our own rename went through.
+    ThreadRenamed {
+        thread_id: String,
+        name: String,
+    },
+    /// Archive, unarchive or rename didn't work. Shown in the sidebar.
+    ThreadActionFailed(String),
+    /// The browser sign-in is open and waits for the user.
+    LoginStarted {
+        auth_url: String,
+        login_id: String,
+    },
+    /// Starting or cancelling the sign-in didn't work.
+    LoginFailed(String),
+    /// The waiting sign-in was cancelled.
+    LoginCancelled,
     /// The answer to `turn/start`.
     TurnStarted {
         thread_id: String,
@@ -134,6 +155,19 @@ pub enum Event {
     },
     /// The app-server went away.
     Disconnected,
+}
+
+/// Signing in with ChatGPT from inside Corrode.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Login {
+    #[default]
+    Idle,
+    /// The browser is open; the app-server waits for the user there.
+    Waiting {
+        auth_url: String,
+        login_id: String,
+    },
+    Failed(String),
 }
 
 /// A value that is fetched in the background: still loading, there, or failed.
@@ -198,6 +232,8 @@ pub struct Session {
     pub access: Access,
     /// How much of the plan's limits is used, if known.
     pub rate_limits: Option<RateLimitSnapshot>,
+    /// Signing in from inside Corrode.
+    pub login: Login,
 }
 
 impl Session {
@@ -211,7 +247,12 @@ impl Session {
                 self.account = Load::Failed(e.clone());
                 self.models = Load::Failed(e);
             }
-            Event::AccountLoaded(a) => self.account = Load::Ready(a),
+            Event::AccountLoaded(a) => {
+                if a.account.is_some() {
+                    self.login = Login::Idle;
+                }
+                self.account = Load::Ready(a);
+            }
             Event::AccountFailed(e) => self.account = Load::Failed(e),
             Event::ModelsLoaded(m) => self.models = Load::Ready(m),
             Event::ModelsFailed(e) => self.models = Load::Failed(e),
@@ -264,6 +305,23 @@ impl Session {
                 self.sidebar_error = None;
             }
             Event::DeleteFailed(e) => self.sidebar_error = Some(format!("Could not delete: {e}")),
+            Event::ThreadArchived {
+                thread_id,
+                archived,
+            } => {
+                self.set_archived(&thread_id, archived);
+                self.sidebar_error = None;
+            }
+            Event::ThreadRenamed { thread_id, name } => {
+                self.set_name(&thread_id, Some(name));
+                self.sidebar_error = None;
+            }
+            Event::ThreadActionFailed(e) => self.sidebar_error = Some(e),
+            Event::LoginStarted { auth_url, login_id } => {
+                self.login = Login::Waiting { auth_url, login_id };
+            }
+            Event::LoginFailed(e) => self.login = Login::Failed(e),
+            Event::LoginCancelled => self.login = Login::Idle,
             Event::ThreadsFailed(e) => self.threads = Load::Failed(e),
             Event::TurnStarted { thread_id, turn_id } => {
                 if let Some(c) = self.conversation_mut(&thread_id) {
@@ -280,6 +338,23 @@ impl Session {
                 self.rate_limits
                     .get_or_insert_with(RateLimitSnapshot::default)
                     .merge(u.rate_limits);
+            }
+            Event::Server(ServerNotification::ThreadArchived(n)) => {
+                self.set_archived(&n.thread_id, true);
+            }
+            Event::Server(ServerNotification::ThreadUnarchived(n)) => {
+                self.set_archived(&n.thread_id, false);
+            }
+            Event::Server(ServerNotification::ThreadNameUpdated(n)) => {
+                self.set_name(&n.thread_id, n.thread_name);
+            }
+            Event::Server(ServerNotification::AccountLoginCompleted(n)) => {
+                self.login = match (n.success, n.error) {
+                    (true, _) => Login::Idle,
+                    (false, Some(e)) => Login::Failed(e),
+                    // Cancelled: nothing to report.
+                    (false, None) => Login::Idle,
+                };
             }
             Event::Server(n) => {
                 if let ThreadState::Ready(c) = &mut self.thread {
@@ -301,6 +376,33 @@ impl Session {
             }
             Event::Disconnected => self.connection = Connection::Disconnected,
         }
+    }
+
+    /// Mark a thread in the sidebar list as archived or not. An archived
+    /// chat that is open closes: it moved out of sight.
+    fn set_archived(&mut self, thread_id: &str, archived: bool) {
+        if let Load::Ready(list) = &mut self.threads
+            && let Some(t) = list.iter_mut().find(|t| t.id == thread_id)
+        {
+            t.archived = archived;
+        }
+        if archived && self.thread_id() == Some(thread_id) {
+            let cwd = self.cwd().map(String::from);
+            self.new_chat(cwd);
+        }
+    }
+
+    fn set_name(&mut self, thread_id: &str, name: Option<String>) {
+        if let Load::Ready(list) = &mut self.threads
+            && let Some(t) = list.iter_mut().find(|t| t.id == thread_id)
+        {
+            t.name = name;
+        }
+    }
+
+    /// Signed in with an account (ChatGPT or API key)?
+    pub fn signed_in(&self) -> bool {
+        matches!(&self.account, Load::Ready(a) if a.account.is_some())
     }
 
     /// A fresh, empty chat, optionally already in a folder.
@@ -392,9 +494,7 @@ pub fn account_short(response: &GetAccountResponse) -> String {
 /// Long description of the account, for a tooltip.
 pub fn account_label(response: &GetAccountResponse) -> String {
     match &response.account {
-        None if response.requires_openai_auth => {
-            "Not signed in. Run `codex login` in a terminal.".into()
-        }
+        None if response.requires_openai_auth => "Not signed in.".into(),
         Some(Account::Chatgpt {
             email,
             plan_type,
@@ -408,6 +508,14 @@ pub fn account_label(response: &GetAccountResponse) -> String {
             s
         }
         _ => account_short(response),
+    }
+}
+
+/// The email of a ChatGPT account, if there is one.
+pub fn account_email(response: &GetAccountResponse) -> Option<&str> {
+    match &response.account {
+        Some(Account::Chatgpt { email, .. }) => email.as_deref(),
+        _ => None,
     }
 }
 
@@ -428,6 +536,7 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn info() -> InitializeResponse {
         InitializeResponse {
@@ -521,6 +630,7 @@ mod tests {
         let mut s = Session::default();
         let t = Thread {
             id: "t".into(),
+            archived: false,
             name: None,
             preview: String::new(),
             cwd: "/p".into(),
@@ -549,7 +659,7 @@ mod tests {
             account: None,
             requires_openai_auth: true,
         };
-        assert!(account_label(&signed_out).contains("codex login"));
+        assert_eq!(account_label(&signed_out), "Not signed in.");
         assert_eq!(account_short(&signed_out), "Not signed in");
         let chatgpt = GetAccountResponse {
             account: Some(Account::Chatgpt {
@@ -567,5 +677,94 @@ mod tests {
     #[test]
     fn reads_codex_version() {
         assert_eq!(codex_version(&info()), Some("0.179.0"));
+    }
+
+    fn thread(id: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            archived: false,
+            name: None,
+            preview: "hello".into(),
+            cwd: "/p".into(),
+            updated_at: 0,
+            turns: vec![],
+        }
+    }
+
+    #[test]
+    fn archive_rename_and_their_notifications() {
+        let mut s = Session::default();
+        s.apply(Event::ThreadsLoaded(vec![thread("a"), thread("b")]));
+        s.apply(Event::ThreadArchived {
+            thread_id: "a".into(),
+            archived: true,
+        });
+        assert!(s.thread_list()[0].archived);
+        // Another Codex app brings it back and renames the other one.
+        s.apply(Event::Server(
+            ServerNotification::parse("thread/unarchived", Some(json!({"threadId": "a"}))).unwrap(),
+        ));
+        assert!(!s.thread_list()[0].archived);
+        s.apply(Event::Server(
+            ServerNotification::parse(
+                "thread/name/updated",
+                Some(json!({"threadId": "b", "threadName": "Plans"})),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(s.thread_list()[1].title(), "Plans");
+        s.apply(Event::ThreadActionFailed("Could not rename: nope".into()));
+        assert!(s.sidebar_error.is_some());
+        s.apply(Event::ThreadRenamed {
+            thread_id: "a".into(),
+            name: "Mine".into(),
+        });
+        assert_eq!(s.thread_list()[0].title(), "Mine");
+        assert!(s.sidebar_error.is_none());
+    }
+
+    #[test]
+    fn archiving_the_open_chat_closes_it() {
+        let mut s = Session::default();
+        s.apply(Event::ThreadsLoaded(vec![thread("a")]));
+        s.apply(Event::ThreadResumed {
+            thread: thread("a"),
+            cwd: "/p".into(),
+            model: "m".into(),
+            access: None,
+        });
+        s.apply(Event::ThreadArchived {
+            thread_id: "a".into(),
+            archived: true,
+        });
+        assert_eq!(
+            s.thread,
+            ThreadState::Draft {
+                cwd: Some("/p".into())
+            }
+        );
+    }
+
+    #[test]
+    fn sign_in_waits_then_ends() {
+        let mut s = Session::default();
+        s.apply(Event::LoginStarted {
+            auth_url: "https://x".into(),
+            login_id: "l".into(),
+        });
+        assert!(matches!(s.login, Login::Waiting { .. }));
+        let done = |success: bool, error: Option<&str>| {
+            Event::Server(
+                ServerNotification::parse(
+                    "account/login/completed",
+                    Some(json!({"success": success, "loginId": "l", "error": error})),
+                )
+                .unwrap(),
+            )
+        };
+        s.apply(done(false, Some("denied")));
+        assert_eq!(s.login, Login::Failed("denied".into()));
+        s.apply(done(true, None));
+        assert_eq!(s.login, Login::Idle);
     }
 }

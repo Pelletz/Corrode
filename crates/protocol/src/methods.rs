@@ -104,6 +104,72 @@ pub enum Account {
 }
 
 // ---------------------------------------------------------------------------
+// account/login/start, account/login/cancel, account/logout
+// (schemas/v2/LoginAccount*.json, CancelLoginAccount*.json, LogoutAccount*.json)
+// ---------------------------------------------------------------------------
+
+/// `account/login/start`: sign in with ChatGPT in the browser. The
+/// app-server opens a local callback, keeps the tokens itself and reports
+/// the end with `account/login/completed`. Corrode only opens the URL.
+pub enum AccountLoginStart {}
+
+impl Request for AccountLoginStart {
+    const METHOD: &'static str = "account/login/start";
+    type Params = AccountLoginStartParams;
+    type Response = AccountLoginStartResponse;
+}
+
+/// How to sign in. Only the browser flow; tagged by `"type"`, so this is
+/// sent as `{"type": "chatgpt"}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AccountLoginStartParams {
+    Chatgpt,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AccountLoginStartResponse {
+    /// Open `auth_url` in the browser; `login_id` cancels it again.
+    #[serde(rename_all = "camelCase")]
+    Chatgpt { auth_url: String, login_id: String },
+    /// A sign-in kind Corrode didn't ask for.
+    #[serde(other)]
+    Other,
+}
+
+/// `account/login/cancel`: stop a sign-in that is still waiting.
+pub enum AccountLoginCancel {}
+
+impl Request for AccountLoginCancel {
+    const METHOD: &'static str = "account/login/cancel";
+    type Params = AccountLoginCancelParams;
+    type Response = AccountLoginCancelResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginCancelParams {
+    pub login_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountLoginCancelResponse {
+    /// "canceled" or "notFound" (it had finished already).
+    pub status: String,
+}
+
+/// `account/logout`: the app-server forgets the account. No params.
+pub enum AccountLogout {}
+
+impl Request for AccountLogout {
+    const METHOD: &'static str = "account/logout";
+    type Params = ();
+    /// An empty object.
+    type Response = serde::de::IgnoredAny;
+}
+
+// ---------------------------------------------------------------------------
 // model/list  (schemas/v2/ModelListParams.json, ModelListResponse.json)
 // ---------------------------------------------------------------------------
 
@@ -307,6 +373,10 @@ pub enum SandboxPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub id: String,
+    /// Not in the schema: Corrode sets it from which list the thread came
+    /// (`thread/list` with `archived: true` or `false`).
+    #[serde(skip)]
+    pub archived: bool,
     /// A generated title, once Codex has made one.
     #[serde(default)]
     pub name: Option<String>,
@@ -399,6 +469,48 @@ impl Request for ThreadDelete {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDeleteParams {
     pub thread_id: String,
+}
+
+/// `thread/archive`: move a conversation out of the normal list.
+pub enum ThreadArchive {}
+
+impl Request for ThreadArchive {
+    const METHOD: &'static str = "thread/archive";
+    type Params = ThreadIdParams;
+    /// An empty object.
+    type Response = serde::de::IgnoredAny;
+}
+
+/// `thread/unarchive`: bring an archived conversation back.
+pub enum ThreadUnarchive {}
+
+impl Request for ThreadUnarchive {
+    const METHOD: &'static str = "thread/unarchive";
+    type Params = ThreadIdParams;
+    type Response = serde::de::IgnoredAny;
+}
+
+/// Params that are only a thread id (`thread/archive`, `thread/unarchive`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadIdParams {
+    pub thread_id: String,
+}
+
+/// `thread/name/set`: give a conversation a name of the user's choosing.
+pub enum ThreadSetName {}
+
+impl Request for ThreadSetName {
+    const METHOD: &'static str = "thread/name/set";
+    type Params = ThreadSetNameParams;
+    type Response = serde::de::IgnoredAny;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetNameParams {
+    pub thread_id: String,
+    pub name: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -532,11 +644,59 @@ mod tests {
             ThreadList::METHOD,
             ThreadResume::METHOD,
             ThreadDelete::METHOD,
+            ThreadArchive::METHOD,
+            ThreadUnarchive::METHOD,
+            ThreadSetName::METHOD,
+            AccountLoginStart::METHOD,
+            AccountLoginCancel::METHOD,
+            AccountLogout::METHOD,
+            RateLimitsRead::METHOD,
         ] {
             assert!(requests.iter().any(|r| r == m), "{m} missing in schema");
         }
         let notifications = methods(&crate::test_schema::text("ClientNotification.json"));
         assert!(notifications.iter().any(|n| n == Initialized::METHOD));
+    }
+
+    #[test]
+    fn thread_and_login_params_match_schema() {
+        if !crate::test_schema::available() {
+            return;
+        }
+        let c = schema(&crate::test_schema::text("ClientRequest.json"));
+        let d = &c["definitions"];
+        check_fields(&d["ThreadArchiveParams"], &["threadId"], &[]);
+        check_fields(&d["ThreadUnarchiveParams"], &["threadId"], &[]);
+        check_fields(&d["ThreadSetNameParams"], &["threadId", "name"], &[]);
+        check_fields(&d["CancelLoginAccountParams"], &["loginId"], &[]);
+        // The browser sign-in is the "chatgpt" kind, and needs nothing else.
+        let chatgpt = d["LoginAccountParams"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["enum"][0] == "chatgpt")
+            .expect("no chatgpt sign-in in schema");
+        assert_eq!(chatgpt["required"], json!(["type"]));
+        assert_eq!(
+            serde_json::to_value(AccountLoginStartParams::Chatgpt).unwrap(),
+            json!({"type": "chatgpt"})
+        );
+        let r = schema(&crate::test_schema::text("v2/LoginAccountResponse.json"));
+        let chatgpt = r["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["enum"][0] == "chatgpt")
+            .unwrap();
+        check_fields(chatgpt, &["authUrl", "loginId", "type"], &[]);
+        let r: AccountLoginStartResponse = serde_json::from_value(
+            json!({"type": "chatgpt", "authUrl": "https://x", "loginId": "l"}),
+        )
+        .unwrap();
+        assert!(matches!(r, AccountLoginStartResponse::Chatgpt { .. }));
+        let r: AccountLoginStartResponse =
+            serde_json::from_value(json!({"type": "apiKey"})).unwrap();
+        assert_eq!(r, AccountLoginStartResponse::Other);
     }
 
     /// Checks one of our hand-written types against the official schema.

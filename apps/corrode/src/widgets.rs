@@ -209,6 +209,38 @@ pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> Response {
     }
 }
 
+/// The main action of a dialog or card: pink, dark text.
+pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    filled_button(ui, text, theme::ACCENT, theme::ON_ACCENT)
+}
+
+/// A destructive action (delete, sign out, full access): red, white text.
+pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    filled_button(ui, text, Color32::from_rgb(190, 62, 52), Color32::WHITE)
+}
+
+/// A filled button that brightens a little on hover.
+fn filled_button(ui: &mut Ui, text: &str, fill: Color32, color: Color32) -> Response {
+    let galley = egui::WidgetText::from(RichText::new(text).color(color)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let padding = egui::vec2(12.0, 7.0);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + padding * 2.0, Sense::click());
+    let h = ease(
+        ui,
+        response.id.with("hover"),
+        response.hovered(),
+        HOVER_TIME,
+    );
+    ui.painter()
+        .rect_filled(rect, 9.0, mix(fill, Color32::WHITE, h * 0.12));
+    ui.painter().galley(rect.min + padding, galley, color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// A small ring that fills up clockwise, for usage. Pink, red near the end.
 pub fn paint_meter(painter: &egui::Painter, rect: Rect, fraction: f32) {
     let fraction = fraction.clamp(0.0, 1.0);

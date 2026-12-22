@@ -33,6 +33,15 @@ pub enum ServerNotification {
     /// New numbers for the plan's limits (`account/rateLimits/updated`).
     /// Not tied to a thread.
     RateLimitsUpdated(RateLimitsNotification),
+    /// A thread was archived (`thread/archived`), here or in another
+    /// Codex app.
+    ThreadArchived(ThreadIdNotification),
+    /// A thread came back from the archive (`thread/unarchived`).
+    ThreadUnarchived(ThreadIdNotification),
+    /// A thread got a new name (`thread/name/updated`).
+    ThreadNameUpdated(ThreadNameUpdatedNotification),
+    /// A sign-in finished, well or not (`account/login/completed`).
+    AccountLoginCompleted(AccountLoginCompletedNotification),
     /// A method Corrode doesn't handle (yet).
     Other(String),
 }
@@ -60,6 +69,12 @@ impl ServerNotification {
             "account/rateLimits/updated" => {
                 Self::RateLimitsUpdated(serde_json::from_value(params)?)
             }
+            "thread/archived" => Self::ThreadArchived(serde_json::from_value(params)?),
+            "thread/unarchived" => Self::ThreadUnarchived(serde_json::from_value(params)?),
+            "thread/name/updated" => Self::ThreadNameUpdated(serde_json::from_value(params)?),
+            "account/login/completed" => {
+                Self::AccountLoginCompleted(serde_json::from_value(params)?)
+            }
             other => Self::Other(other.to_string()),
         })
     }
@@ -73,7 +88,9 @@ impl ServerNotification {
             Self::Error(n) => Some(&n.thread_id),
             Self::ServerRequestResolved(n) => Some(&n.thread_id),
             Self::TokenUsageUpdated(n) => Some(&n.thread_id),
-            Self::RateLimitsUpdated(_) | Self::Other(_) => None,
+            Self::ThreadArchived(n) | Self::ThreadUnarchived(n) => Some(&n.thread_id),
+            Self::ThreadNameUpdated(n) => Some(&n.thread_id),
+            Self::RateLimitsUpdated(_) | Self::AccountLoginCompleted(_) | Self::Other(_) => None,
         }
     }
 }
@@ -121,6 +138,33 @@ pub struct ErrorNotification {
 pub struct RequestResolvedNotification {
     pub thread_id: String,
     pub request_id: RequestId,
+}
+
+/// `thread/archived`, `thread/unarchived`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadIdNotification {
+    pub thread_id: String,
+}
+
+/// `thread/name/updated`. No name: back to the generated title.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadNameUpdatedNotification {
+    pub thread_id: String,
+    #[serde(default)]
+    pub thread_name: Option<String>,
+}
+
+/// `account/login/completed`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginCompletedNotification {
+    pub success: bool,
+    #[serde(default)]
+    pub login_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// `thread/tokenUsage/updated`
@@ -347,6 +391,10 @@ mod tests {
             "serverRequest/resolved",
             "thread/tokenUsage/updated",
             "account/rateLimits/updated",
+            "thread/archived",
+            "thread/unarchived",
+            "thread/name/updated",
+            "account/login/completed",
         ] {
             assert!(n.iter().any(|x| x == m), "{m} missing in schema");
         }
@@ -612,5 +660,37 @@ mod tests {
         ] {
             assert!(b.get(f).is_some(), "{f} missing");
         }
+    }
+
+    #[test]
+    fn thread_and_login_notifications_match_schema() {
+        if !crate::test_schema::available() {
+            return;
+        }
+        let d = &schema(&crate::test_schema::text("ServerNotification.json"))["definitions"];
+        for k in ["ThreadArchivedNotification", "ThreadUnarchivedNotification"] {
+            assert_eq!(d[k]["required"], json!(["threadId"]), "{k}");
+        }
+        let name = &d["ThreadNameUpdatedNotification"]["properties"];
+        assert!(name.get("threadName").is_some());
+        let login = &d["AccountLoginCompletedNotification"]["properties"];
+        for f in ["success", "loginId", "error"] {
+            assert!(login.get(f).is_some(), "{f} missing");
+        }
+        let n = ServerNotification::parse(
+            "account/login/completed",
+            Some(json!({"success": false, "loginId": "l", "error": "denied"})),
+        )
+        .unwrap();
+        assert!(matches!(
+            n,
+            ServerNotification::AccountLoginCompleted(AccountLoginCompletedNotification {
+                success: false,
+                ..
+            })
+        ));
+        let n = ServerNotification::parse("thread/name/updated", Some(json!({"threadId": "t"})))
+            .unwrap();
+        assert_eq!(n.thread_id(), Some("t"));
     }
 }

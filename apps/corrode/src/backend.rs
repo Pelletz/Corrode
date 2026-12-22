@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use corrode_protocol::{
-    AccountRead, ApprovalDecision, ApprovalResponse, ClientInfo, GetAccountParams, Model,
-    ModelList, ModelListParams, RateLimitsRead, RequestId, SandboxMode, ServerNotification,
-    ServerRequest, ThreadDelete, ThreadDeleteParams, ThreadList, ThreadListParams, ThreadResume,
-    ThreadResumeParams, ThreadStart, ThreadStartParams, TurnInterrupt, TurnInterruptParams,
-    TurnStart, TurnStartParams, UserInput,
+    AccountLoginCancel, AccountLoginCancelParams, AccountLoginStart, AccountLoginStartParams,
+    AccountLoginStartResponse, AccountLogout, AccountRead, ApprovalDecision, ApprovalResponse,
+    ClientInfo, GetAccountParams, Model, ModelList, ModelListParams, RateLimitsRead, RequestId,
+    SandboxMode, ServerNotification, ServerRequest, Thread, ThreadArchive, ThreadDelete,
+    ThreadDeleteParams, ThreadIdParams, ThreadList, ThreadListParams, ThreadResume,
+    ThreadResumeParams, ThreadSetName, ThreadSetNameParams, ThreadStart, ThreadStartParams,
+    ThreadUnarchive, TurnInterrupt, TurnInterruptParams, TurnStart, TurnStartParams, UserInput,
 };
 use corrode_rpc::{AppServer, METHOD_NOT_FOUND, RpcError, ServerMessage};
 use corrode_session::{Access, Approval, ApprovalKind, Event};
@@ -53,6 +55,24 @@ pub enum Command {
     Delete {
         thread_id: String,
     },
+    /// Move a thread into the archive, or (`archived: false`) back out.
+    Archive {
+        thread_id: String,
+        archived: bool,
+    },
+    /// Give a thread a name of the user's choosing.
+    Rename {
+        thread_id: String,
+        name: String,
+    },
+    /// Sign in with ChatGPT in the browser.
+    Login,
+    /// Stop a sign-in that is still waiting.
+    CancelLogin {
+        login_id: String,
+    },
+    /// The app-server forgets the account.
+    Logout,
 }
 
 /// The window's handle to the background thread.
@@ -244,6 +264,68 @@ async fn handle_command(server: Arc<AppServer>, ui: Ui, command: Command) {
                 Err(e) => ui.send(Event::DeleteFailed(e.to_string())),
             }
         }
+        Command::Archive {
+            thread_id,
+            archived,
+        } => {
+            let params = ThreadIdParams {
+                thread_id: thread_id.clone(),
+            };
+            let result = if archived {
+                client.request::<ThreadArchive>(&params).await
+            } else {
+                client.request::<ThreadUnarchive>(&params).await
+            };
+            match result {
+                Ok(_) => {
+                    ui.send(Event::ThreadArchived {
+                        thread_id: thread_id.clone(),
+                        archived,
+                    });
+                    refresh_threads_trusting(&server, &ui, Some((&thread_id, archived))).await;
+                }
+                Err(e) => {
+                    let what = if archived { "archive" } else { "unarchive" };
+                    ui.send(Event::ThreadActionFailed(format!("Could not {what}: {e}")));
+                }
+            }
+        }
+        Command::Rename { thread_id, name } => {
+            let params = ThreadSetNameParams {
+                thread_id: thread_id.clone(),
+                name: name.clone(),
+            };
+            match client.request::<ThreadSetName>(&params).await {
+                Ok(_) => ui.send(Event::ThreadRenamed { thread_id, name }),
+                Err(e) => ui.send(Event::ThreadActionFailed(format!("Could not rename: {e}"))),
+            }
+        }
+        Command::Login => {
+            match client
+                .request::<AccountLoginStart>(&AccountLoginStartParams::Chatgpt)
+                .await
+            {
+                Ok(AccountLoginStartResponse::Chatgpt { auth_url, login_id }) => {
+                    open_in_browser(&auth_url);
+                    ui.send(Event::LoginStarted { auth_url, login_id });
+                }
+                Ok(AccountLoginStartResponse::Other) => ui.send(Event::LoginFailed(
+                    "The app-server offered a kind of sign-in Corrode doesn't support.".into(),
+                )),
+                Err(e) => ui.send(Event::LoginFailed(e.to_string())),
+            }
+        }
+        Command::CancelLogin { login_id } => {
+            let params = AccountLoginCancelParams { login_id };
+            match client.request::<AccountLoginCancel>(&params).await {
+                Ok(_) => ui.send(Event::LoginCancelled),
+                Err(e) => ui.send(Event::LoginFailed(format!("Could not cancel: {e}"))),
+            }
+        }
+        Command::Logout => match client.request::<AccountLogout>(&()).await {
+            Ok(_) => after_account_change(&server, &ui).await,
+            Err(e) => ui.send(Event::AccountFailed(format!("Could not sign out: {e}"))),
+        },
         Command::Interrupt { thread_id, turn_id } => {
             let params = TurnInterruptParams {
                 thread_id: thread_id.clone(),
@@ -296,15 +378,79 @@ async fn refresh_rate_limits(server: &AppServer, ui: &Ui) {
     }
 }
 
-/// Reload the sidebar's list of conversations.
+/// Reload the sidebar's list of conversations: the normal ones and the
+/// archived ones.
 async fn refresh_threads(server: &AppServer, ui: &Ui) {
-    let params = ThreadListParams {
-        limit: Some(50),
-        ..Default::default()
+    refresh_threads_trusting(server, ui, None).await;
+}
+
+/// Like `refresh_threads`, but right after we archived or unarchived a
+/// thread: the list can lag behind for a moment, and our own change is
+/// what counts, so `changed` overrides it.
+async fn refresh_threads_trusting(server: &AppServer, ui: &Ui, changed: Option<(&str, bool)>) {
+    let mut threads: Vec<Thread> = Vec::new();
+    for archived in [false, true] {
+        let params = ThreadListParams {
+            limit: Some(50),
+            archived: Some(archived),
+            ..Default::default()
+        };
+        match server.client().request::<ThreadList>(&params).await {
+            Ok(r) => threads.extend(r.data.into_iter().map(|mut t| {
+                t.archived = archived;
+                t
+            })),
+            Err(e) => {
+                ui.send(Event::ThreadsFailed(e.to_string()));
+                return;
+            }
+        }
+    }
+    if let Some((id, archived)) = changed {
+        // A thread may show up in both lists for a moment; keep one.
+        let mut seen = false;
+        threads.retain_mut(|t| {
+            if t.id != id {
+                return true;
+            }
+            t.archived = archived;
+            !std::mem::replace(&mut seen, true)
+        });
+    }
+    ui.send(Event::ThreadsLoaded(threads));
+}
+
+/// After sign-in or sign-out: everything that depends on the account.
+async fn after_account_change(server: &AppServer, ui: &Ui) {
+    match server
+        .client()
+        .request::<AccountRead>(&GetAccountParams::default())
+        .await
+    {
+        Ok(account) => ui.send(Event::AccountLoaded(account)),
+        Err(e) => ui.send(Event::AccountFailed(e.to_string())),
+    }
+    match all_models(server).await {
+        Ok(models) => ui.send(Event::ModelsLoaded(models)),
+        Err(e) => ui.send(Event::ModelsFailed(e.to_string())),
+    }
+    refresh_rate_limits(server, ui).await;
+    refresh_threads(server, ui).await;
+}
+
+/// Open a web page in the user's browser.
+fn open_in_browser(url: &str) {
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
     };
-    match server.client().request::<ThreadList>(&params).await {
-        Ok(r) => ui.send(Event::ThreadsLoaded(r.data)),
-        Err(e) => ui.send(Event::ThreadsFailed(e.to_string())),
+    if let Err(e) = command.arg(url).spawn() {
+        eprintln!("corrode: could not open the browser: {e}");
     }
 }
 
@@ -321,6 +467,14 @@ fn handle_server_message(server: &Arc<AppServer>, ui: &Ui, message: ServerMessag
                             refresh_threads(&server, &ui).await;
                             refresh_rate_limits(&server, &ui).await;
                         });
+                    }
+                    // Signed in: reload what depends on the account.
+                    if matches!(
+                        n,
+                        ServerNotification::AccountLoginCompleted(ref c) if c.success
+                    ) {
+                        let (server, ui) = (Arc::clone(server), ui.clone());
+                        tokio::spawn(async move { after_account_change(&server, &ui).await });
                     }
                     ui.send(Event::Server(n));
                 }

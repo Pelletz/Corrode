@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use corrode_ghost::{Animator, Scene};
 use corrode_protocol::{
-    ApprovalDecision, CommandStatus, FileUpdateChange, PatchChangeKind, RequestId, Thread,
+    Account, ApprovalDecision, CommandStatus, FileUpdateChange, PatchChangeKind, RequestId, Thread,
 };
 use corrode_session::{
-    Access, Approval, ApprovalKind, Connection, Conversation, Entry, Event, Load, Session,
-    ThreadState, TurnState, account_label, account_short, codex_version,
+    Access, Approval, ApprovalKind, Connection, Conversation, Entry, Event, Load, Login, Session,
+    ThreadState, TurnState, account_email, account_short, codex_version,
 };
 use eframe::egui::{self, Align, Id, Key, KeyboardShortcut, Layout, Modifiers, RichText};
 
@@ -48,8 +48,15 @@ pub struct CorrodeApp {
     flight: Option<(egui::Rect, f64)>,
     /// The chat waiting for "really delete?".
     confirm_delete: Option<Thread>,
+    /// The chat waiting for a new name, and the name typed so far.
+    rename_thread: Option<Thread>,
+    rename_text: String,
+    /// "Sign out?" is open.
+    confirm_logout: bool,
     /// "Give Codex full access?" is open.
     confirm_full: bool,
+    /// Show archived chats instead of recent chats in the sidebar.
+    show_archived: bool,
 }
 
 /// What the ghost in the chat shows right now.
@@ -74,6 +81,15 @@ enum Action {
     Copy(String),
     /// Right-click → "Delete chat": ask first.
     AskDelete(Thread),
+    /// Right-click → "Rename": a small dialog.
+    AskRename(Thread),
+    /// Move a chat into the archive (`true`) or back out (`false`).
+    Archive(Thread, bool),
+    /// Switch the sidebar between recent and archived chats.
+    ShowArchived(bool),
+    Login,
+    CancelLogin(String),
+    AskLogout,
     /// The user answered an approval card.
     Answer(RequestId, ApprovalDecision),
     /// A new access level from the chip. Full access asks first.
@@ -98,7 +114,11 @@ impl CorrodeApp {
             welcome_ghost: None,
             flight: None,
             confirm_delete: None,
+            rename_thread: None,
+            rename_text: String::new(),
+            confirm_logout: false,
             confirm_full: false,
+            show_archived: false,
         }
     }
 
@@ -120,6 +140,18 @@ impl CorrodeApp {
             Action::Stop => self.stop(),
             Action::Copy(text) => ctx.copy_text(text),
             Action::AskDelete(thread) => self.confirm_delete = Some(thread),
+            Action::AskRename(thread) => {
+                self.rename_text = thread.title().to_string();
+                self.rename_thread = Some(thread);
+            }
+            Action::Archive(thread, archived) => self.backend.send(Command::Archive {
+                thread_id: thread.id,
+                archived,
+            }),
+            Action::ShowArchived(on) => self.show_archived = on,
+            Action::Login => self.backend.send(Command::Login),
+            Action::CancelLogin(login_id) => self.backend.send(Command::CancelLogin { login_id }),
+            Action::AskLogout => self.confirm_logout = true,
             Action::Answer(id, decision) => self.answer(&id, decision),
             Action::SetAccess(Access::Full) => self.confirm_full = true,
             Action::SetAccess(access) => self.session.access = access,
@@ -203,17 +235,123 @@ impl CorrodeApp {
         }
     }
 
+    /// "Sign out?" over a dimmed window, until answered.
+    fn confirm_logout_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_logout {
+            return;
+        }
+        let mut answer = None;
+        let response = egui::Modal::new(Id::unique("confirm-logout"))
+            .frame(dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(RichText::new("Sign out?").size(18.0).color(theme::TEXT));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Codex forgets this account, here and in the other Codex apps on this Mac.",
+                    )
+                    .color(theme::WEAK),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::danger_button(ui, "Sign out").clicked() {
+                        answer = Some(true);
+                    }
+                    if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        // Esc or a click next to the dialog means "no".
+        if response.should_close() {
+            answer = Some(false);
+        }
+        if let Some(yes) = answer {
+            if yes {
+                self.backend.send(Command::Logout);
+            }
+            self.confirm_logout = false;
+        }
+    }
+
+    /// "Rename chat" with a text field, until saved or cancelled.
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(thread) = self.rename_thread.clone() else {
+            return;
+        };
+        let mut answer = None;
+        let response = egui::Modal::new(Id::unique("rename-chat"))
+            .frame(dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(RichText::new("Rename chat").size(18.0).color(theme::TEXT));
+                ui.add_space(10.0);
+                let field = egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+                    .corner_radius(9)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        egui::TextEdit::singleline(&mut self.rename_text)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(RichText::new("Chat name").color(theme::WEAK))
+                            .show(ui)
+                    })
+                    .inner;
+                // Ready to type when the dialog opens, with the old name selected.
+                let first = ui.ctx().data_mut(|d| {
+                    let key = Id::unique(("rename-opened", &thread.id));
+                    let first = d.get_temp::<bool>(key).is_none();
+                    d.insert_temp(key, true);
+                    first
+                });
+                if first {
+                    field.response.request_focus();
+                    let mut state = field.state.clone();
+                    let all = egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(self.rename_text.chars().count()),
+                    );
+                    state.cursor.set_char_range(Some(all));
+                    state.store(ui.ctx(), field.response.id);
+                }
+                // Return in a single-line field ends editing: that is "save".
+                let enter = field.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::primary_button(ui, "Save").clicked() || enter {
+                        answer = Some(true);
+                    }
+                    if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if response.should_close() {
+            answer = Some(false);
+        }
+        if let Some(save) = answer {
+            let name = self.rename_text.trim().to_string();
+            if save && !name.is_empty() && name != thread.title() {
+                self.backend.send(Command::Rename {
+                    thread_id: thread.id.clone(),
+                    name,
+                });
+            }
+            ctx.data_mut(|d| d.remove::<bool>(Id::unique(("rename-opened", &thread.id))));
+            self.rename_thread = None;
+        }
+    }
+
     /// "Give Codex full access?" over a dimmed window, until answered.
     fn confirm_full_dialog(&mut self, ctx: &egui::Context) {
         if !self.confirm_full {
             return;
         }
         let mut answer = None;
-        let frame = egui::Frame::new()
-            .fill(theme::CARD)
-            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
-            .corner_radius(16)
-            .inner_margin(egui::Margin::same(20));
+        let frame = dialog_frame();
         let response = egui::Modal::new(Id::unique("confirm-full"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -241,12 +379,8 @@ impl CorrodeApp {
                 );
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let allow = egui::Button::new(
-                        RichText::new("Allow full access").color(egui::Color32::WHITE),
-                    )
-                    .fill(egui::Color32::from_rgb(190, 62, 52))
-                    .corner_radius(9);
-                    if ui.add(allow).clicked() {
+                    let allow = widgets::danger_button(ui, "Allow full access");
+                    if allow.clicked() {
                         answer = Some(true);
                     }
                     if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
@@ -271,11 +405,7 @@ impl CorrodeApp {
             return;
         };
         let mut answer = None;
-        let frame = egui::Frame::new()
-            .fill(theme::CARD)
-            .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
-            .corner_radius(16)
-            .inner_margin(egui::Margin::same(20));
+        let frame = dialog_frame();
         let response = egui::Modal::new(Id::unique("confirm-delete"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -295,11 +425,8 @@ impl CorrodeApp {
                 );
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let delete =
-                        egui::Button::new(RichText::new("Delete").color(egui::Color32::WHITE))
-                            .fill(egui::Color32::from_rgb(190, 62, 52))
-                            .corner_radius(9);
-                    if ui.add(delete).clicked() {
+                    let delete = widgets::danger_button(ui, "Delete");
+                    if delete.clicked() {
                         answer = Some(true);
                     }
                     if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
@@ -433,7 +560,10 @@ impl eframe::App for CorrodeApp {
 
         let mut actions = Vec::new();
         // Esc stops Codex, unless it's closing the delete dialog.
-        let dialog_open = self.confirm_delete.is_some() || self.confirm_full;
+        let dialog_open = self.confirm_delete.is_some()
+            || self.confirm_full
+            || self.rename_thread.is_some()
+            || self.confirm_logout;
         if ui.input(|i| i.key_pressed(Key::Escape)) && !dialog_open {
             actions.push(Action::Stop);
         }
@@ -457,7 +587,14 @@ impl eframe::App for CorrodeApp {
                     .inner_margin(egui::Margin::symmetric(10, 14)),
             )
             .show(ui, |ui| {
-                let hovered = sidebar(ui, &self.session, logo, logo_alpha, &mut actions);
+                let hovered = sidebar(
+                    ui,
+                    &self.session,
+                    logo,
+                    logo_alpha,
+                    self.show_archived,
+                    &mut actions,
+                );
                 if hovered && logo_alpha > 0.9 && self.logo_hop.is_none() {
                     self.logo_hop = Some(now);
                 }
@@ -500,7 +637,7 @@ impl eframe::App for CorrodeApp {
                 ui.add_space((1.0 - fade) * 10.0);
                 match &self.session.thread {
                     ThreadState::Draft { .. } => {
-                        welcome_rect = Some(welcome(ui, &self.session.connection, now));
+                        welcome_rect = Some(welcome(ui, &self.session, now, &mut actions));
                     }
                     ThreadState::Starting { cwd, pending } => column(ui, |ui| {
                         ui.add_space(28.0);
@@ -549,6 +686,8 @@ impl eframe::App for CorrodeApp {
         }
 
         self.confirm_delete_dialog(ui.ctx());
+        self.rename_dialog(ui.ctx());
+        self.confirm_logout_dialog(ui.ctx());
         self.confirm_full_dialog(ui.ctx());
 
         let ctx = ui.ctx().clone();
@@ -568,6 +707,7 @@ fn sidebar(
     session: &Session,
     logo: (Scene, f32),
     logo_alpha: f32,
+    show_archived: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
     // Status sits at the bottom; panels inside the sidebar keep it there and
@@ -579,7 +719,7 @@ fn sidebar(
             top: 8,
             bottom: 0,
         }))
-        .show(ui, |ui| status(ui, session));
+        .show(ui, |ui| status(ui, session, show_archived, actions));
 
     let logo_hovered = ui
         .horizontal(|ui| {
@@ -607,10 +747,19 @@ fn sidebar(
         actions.push(Action::NewChat(session.cwd().map(String::from)));
     }
 
-    section(ui, "Recent");
+    if show_archived {
+        section(ui, "Archived");
+    } else {
+        section(ui, "Recent");
+    }
     if let Some(e) = &session.sidebar_error {
         ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
     }
+    let threads: Vec<_> = session
+        .thread_list()
+        .iter()
+        .filter(|thread| thread.archived == show_archived)
+        .collect();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match &session.threads {
@@ -622,11 +771,16 @@ fn sidebar(
                 ui.label(RichText::new("  Could not load chats").color(theme::WEAK))
                     .on_hover_text(e);
             }
-            _ if session.thread_list().is_empty() => {
-                ui.label(RichText::new("  No chats yet").color(theme::WEAK));
+            _ if threads.is_empty() => {
+                let empty = if show_archived {
+                    "  No archived chats"
+                } else {
+                    "  No chats yet"
+                };
+                ui.label(RichText::new(empty).color(theme::WEAK));
             }
             _ => {
-                for thread in session.thread_list() {
+                for thread in threads {
                     let selected = session.thread_id() == Some(thread.id.as_str());
                     let row =
                         widgets::boxed_row(ui, 30.0, BoxStyle::ROW, selected, connected, |ui| {
@@ -644,6 +798,19 @@ fn sidebar(
                     }
                     // Right-click: a small menu for this chat.
                     widgets::menu(&row).show(|ui| {
+                        if widgets::menu_item(ui, Icon::Pencil, "Rename", theme::TEXT).clicked() {
+                            actions.push(Action::AskRename(thread.clone()));
+                            ui.close();
+                        }
+                        let label = if thread.archived {
+                            "Unarchive"
+                        } else {
+                            "Archive"
+                        };
+                        if widgets::menu_item(ui, Icon::Archive, label, theme::TEXT).clicked() {
+                            actions.push(Action::Archive(thread.clone(), !thread.archived));
+                            ui.close();
+                        }
                         if widgets::menu_item(ui, Icon::Trash, "Delete chat", theme::DANGER)
                             .clicked()
                         {
@@ -666,7 +833,38 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-fn status(ui: &mut egui::Ui, session: &Session) {
+/// One letter for the account button: the email's first letter.
+fn account_initial(session: &Session) -> String {
+    let email = match &session.account {
+        Load::Ready(a) => match &a.account {
+            Some(Account::Chatgpt { email, .. }) => email.clone(),
+            _ => None,
+        },
+        _ => None,
+    };
+    email
+        .and_then(|e| e.chars().next())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "·".into())
+}
+
+/// A small square button with an icon or a letter, for the sidebar's bottom row.
+fn status_button(
+    ui: &mut egui::Ui,
+    paint: impl FnOnce(&egui::Painter, egui::Rect),
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
+    let h = widgets::ease(ui, response.id.with("hover"), response.hovered(), 0.12);
+    ui.painter().rect_filled(
+        rect,
+        7.0,
+        widgets::mix(egui::Color32::TRANSPARENT, theme::HOVER, h),
+    );
+    paint(ui.painter(), rect);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn status(ui: &mut egui::Ui, session: &Session, show_archived: bool, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         let (color, text, hover) = match &session.connection {
@@ -695,14 +893,87 @@ fn status(ui: &mut egui::Ui, session: &Session) {
         if !hover.is_empty() {
             r.on_hover_text(hover);
         }
-        if let Load::Ready(a) = &session.account {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
-                // The email only shows on hover, so screenshots stay clean.
-                ui.label(RichText::new(account_short(a)).small().color(theme::WEAK))
-                    .on_hover_text(account_label(a));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(4.0);
+            // The account: a letter in a pink circle; a menu with sign out.
+            if let Load::Ready(a) = &session.account {
+                let signed_in = a.account.is_some();
+                let account = status_button(ui, |p, rect| {
+                    let fill = if signed_in {
+                        theme::ACCENT
+                    } else {
+                        theme::CHIP_HOVER
+                    };
+                    p.circle_filled(rect.center(), 10.0, fill);
+                    let color = if signed_in {
+                        theme::ON_ACCENT
+                    } else {
+                        theme::WEAK
+                    };
+                    p.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        account_initial(session),
+                        egui::FontId::proportional(11.0),
+                        color,
+                    );
+                });
+                egui::Popup::menu(&account)
+                    .frame(widgets::menu_frame())
+                    .show(|ui| {
+                        if signed_in {
+                            // Who is signed in, quietly, above the action.
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    if let Some(email) = account_email(a) {
+                                        ui.label(RichText::new(email).color(theme::TEXT));
+                                    }
+                                    ui.label(
+                                        RichText::new(account_short(a)).small().color(theme::WEAK),
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.separator();
+                            if widgets::menu_item(ui, Icon::LogOut, "Sign out", theme::DANGER)
+                                .clicked()
+                            {
+                                actions.push(Action::AskLogout);
+                                ui.close();
+                            }
+                        } else if widgets::menu_item(ui, Icon::User, "Sign in", theme::TEXT)
+                            .clicked()
+                        {
+                            actions.push(Action::Login);
+                            ui.close();
+                        }
+                    });
+            }
+            // Recent ↔ archived chats.
+            let archive = status_button(ui, |p, rect| {
+                let color = if show_archived {
+                    theme::ACCENT
+                } else {
+                    theme::WEAK
+                };
+                icons::paint(
+                    p,
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                    Icon::Archive,
+                    color,
+                );
+            })
+            .on_hover_text(if show_archived {
+                "Back to recent chats"
+            } else {
+                "Archived chats"
             });
-        }
+            if archive.clicked() {
+                actions.push(Action::ShowArchived(!show_archived));
+            }
+        });
     });
     if let Connection::Failed(e) = &session.connection {
         ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
@@ -712,6 +983,15 @@ fn status(ui: &mut egui::Ui, session: &Session) {
 // ---------------------------------------------------------------------------
 // Main area
 // ---------------------------------------------------------------------------
+
+/// The card all dialogs sit on.
+fn dialog_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(egui::Stroke::new(1.0, theme::CARD_STROKE))
+        .corner_radius(16)
+        .inner_margin(egui::Margin::same(20))
+}
 
 /// A centered column of at most `COLUMN_WIDTH`, like a page.
 fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -731,9 +1011,18 @@ fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 }
 
 /// Returns where the ghost is drawn.
-fn welcome(ui: &mut egui::Ui, connection: &Connection, now: f64) -> egui::Rect {
-    let (scene, text) = match connection {
+/// Returns where the ghost is drawn.
+fn welcome(
+    ui: &mut egui::Ui,
+    session: &Session,
+    now: f64,
+    actions: &mut Vec<Action>,
+) -> egui::Rect {
+    let signed_out = matches!(session.connection, Connection::Connected(_))
+        && matches!(&session.account, Load::Ready(a) if a.account.is_none() && a.requires_openai_auth);
+    let (scene, text) = match &session.connection {
         Connection::Starting => (Scene::Walking, "Waking up…"),
+        Connection::Connected(_) if signed_out => (Scene::Idle, "Sign in to start"),
         Connection::Connected(_) => (Scene::Idle, "What are we building?"),
         Connection::Failed(_) | Connection::Disconnected => {
             (Scene::Sleeping, "Codex isn't running")
@@ -745,9 +1034,61 @@ fn welcome(ui: &mut egui::Ui, connection: &Connection, now: f64) -> egui::Rect {
         let rect = ghost_ui::stage_centered(ui, scene, now as f32, ghost_ui::WELCOME_UNIT);
         ui.add_space(8.0);
         ui.label(RichText::new(text).size(28.0).color(theme::TEXT));
+        if signed_out {
+            ui.add_space(14.0);
+            sign_in(ui, &session.login, actions);
+        }
         rect
     })
     .inner
+}
+
+/// Sign in with ChatGPT: a button, then "finish in your browser" while the
+/// app-server waits. Corrode never sees the password or the tokens.
+fn sign_in(ui: &mut egui::Ui, login: &Login, actions: &mut Vec<Action>) {
+    match login {
+        Login::Waiting { auth_url, login_id } => {
+            ui.label(RichText::new("Finish signing in in your browser.").color(theme::WEAK));
+            ui.add_space(10.0);
+            centered_row(ui, |ui| {
+                if widgets::chip(ui, RichText::new("Open the page again"), true).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(auth_url));
+                }
+                if widgets::chip(ui, RichText::new("Cancel"), true).clicked() {
+                    actions.push(Action::CancelLogin(login_id.clone()));
+                }
+            });
+        }
+        Login::Idle | Login::Failed(_) => {
+            if let Login::Failed(e) = login {
+                ui.label(RichText::new(e).color(theme::DANGER));
+                ui.add_space(8.0);
+            }
+            if widgets::primary_button(ui, "Sign in with ChatGPT").clicked() {
+                actions.push(Action::Login);
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Opens your browser. Codex keeps the sign-in, not Corrode.")
+                    .small()
+                    .color(theme::WEAK),
+            );
+        }
+    }
+}
+
+/// Widgets side by side, centered as a group.
+fn centered_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    // Measure once, invisibly, then place the row in the middle.
+    let id = ui.scope_id().with("centered-row");
+    let width: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+        let start = ui.cursor().left();
+        add(ui);
+        let w = ui.min_rect().right() - start;
+        ui.data_mut(|d| d.insert_temp(id, w));
+    });
 }
 
 /// The user's message: a rounded bubble on the right that fits its text.
@@ -1475,16 +1816,8 @@ fn approval_card(
             }
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let allow = egui::Button::new(
-                    RichText::new("Allow  \u{2318}\u{23CE}").color(theme::ON_ACCENT),
-                )
-                .fill(theme::ACCENT)
-                .corner_radius(9);
-                if ui
-                    .add(allow)
-                    .on_hover_text("Allow once (Command+Return)")
-                    .clicked()
-                {
+                let allow = widgets::primary_button(ui, "Allow  \u{2318}\u{23CE}");
+                if allow.on_hover_text("Allow once (Command+Return)").clicked() {
                     actions.push(Action::Answer(
                         approval.id.clone(),
                         ApprovalDecision::Accept,
@@ -1743,6 +2076,19 @@ fn resets_in(at: i64) -> String {
     }
 }
 
+fn access_option(ui: &mut egui::Ui, access: Access, selected: bool) -> egui::Response {
+    let color = if access == Access::Full {
+        theme::DANGER
+    } else {
+        theme::TEXT
+    };
+    let item = widgets::menu_item(ui, access_icon(access), access.label(), color);
+    if selected {
+        icons::selected_bar(ui.painter(), item.rect, theme::ACCENT);
+    }
+    item
+}
+
 /// The access level of this chat. A click opens a small menu; full access
 /// is shown in red, so it is never on by accident.
 fn access_chip(ui: &mut egui::Ui, access: Access, enabled: bool, actions: &mut Vec<Action>) {
@@ -1763,16 +2109,7 @@ fn access_chip(ui: &mut egui::Ui, access: Access, enabled: bool, actions: &mut V
         .frame(widgets::menu_frame())
         .show(|ui| {
             for a in Access::ALL {
-                let color = if a == Access::Full {
-                    theme::DANGER
-                } else {
-                    theme::TEXT
-                };
-                let item = widgets::menu_item(ui, access_icon(a), a.label(), color)
-                    .on_hover_text(a.description());
-                if a == access {
-                    icons::selected_bar(ui.painter(), item.rect, theme::ACCENT);
-                }
+                let item = access_option(ui, a, a == access).on_hover_text(a.description());
                 if item.clicked() {
                     if a != access {
                         actions.push(Action::SetAccess(a));
